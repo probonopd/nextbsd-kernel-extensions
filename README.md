@@ -4,7 +4,8 @@
 `/dev/zram0` that the kext enables as swap itself.
 
 Status: compression works (lz4 by default, zstd level 1 selectable); the
-behavior under heavy memory pressure is not hardened yet (see Open items).
+pressure hardening (reserve for pageout, real-memory cap, soft limit) is in
+but not yet tested on a box.
 
 ## Needs
 
@@ -30,6 +31,8 @@ Set before loading (kenv, `loader.conf`, or `cmdline.txt` on the Pi as
 | `auto_max_mb` | 2048 | limit for `enable=2` |
 | `size_pct` | 100 | device size, percent of RAM |
 | `mem_limit_pct` | 25 | cap on memory for stored data, percent of RAM |
+| `soft_limit_pct` | 90 | above this percent of the cap only pages that compress to half a page or better are accepted; 100 turns it off |
+| `reserve_kb` | 0 | memory held back for the pageout daemon; 0 = RAM/256, at least 1536 and at most 4096 KB |
 | `size_mb`, `mem_limit_mb` | 0 | absolute sizes in MB, override the percentages |
 | `algorithm` | lz4 | `lz4` or `zstd`; changeable at run time, affects new writes only (each stored page remembers its algorithm) |
 
@@ -39,6 +42,16 @@ raw pages count 4096), `orig_data_bytes` (`stored_pages` * 4096; the ratio is
 `orig_data_bytes / compressed_bytes`), `mem_used` (bytes of the size classes
 really taken plus the page table), `rejected_writes`, `device_size`,
 `mem_limit`.
+
+`mem_used` is what the cap is measured on: every item is charged
+size * 10 / 9, because UMA slabs are at least 90% full of items (UMA picks
+multi-page slabs for sizes that would waste more) and the kernel cannot tell
+the pages a zone holds. It errs on the safe side. `item_bytes` is the sum of
+the plain class sizes and `slab_overhead` the difference. `mem_used_total` is
+`mem_used` plus the pageout reserve (`reserve_bytes`), so it is the most the
+device holds. `reserve_uses` counts items the pageout daemon had to take from
+the reserve (it grows only under real pressure), `soft_rejected` writes
+refused only by the soft limit; `rejected_writes` includes both.
 
 ## How it stores
 
@@ -50,11 +63,19 @@ buffer) is allocated once per CPU at load and guarded by a mutex; nothing is
 allocated in the I/O path. lz4 is vendored (`lz4.c`, v1.10.0, BSD-2-Clause);
 zstd comes from the kernel (`zram_zstd.h` declares the entry points used).
 
-Open items for pressure hardening: UMA slab waste is not in `mem_used`;
-freed swap slots stay stored until overwritten on kernels without patch 0136.
+Freed swap slots stay stored until overwritten on kernels without patch 0136.
 
-A write that would exceed the cap fails with ENOMEM and the swap pager keeps
-the page. Unloading swaps the device off first and refuses (EBUSY/ENOMEM) if
+Under pressure: each size-class zone keeps a reserve of items
+(`uma_zone_reserve()`, filled at load). A swap pager write (BIO_SWAP, or any
+thread of the pageout process) that cannot get an item or slab normally retries
+with `M_USE_RESERVE`, so pageout can still hand pages to the device when free
+memory is almost gone; the next normal allocation refills the reserve. Above
+the soft limit raw pages and poor compressions are refused first.
+
+A write that would exceed the cap fails with EIO (ENOMEM would make GEOM
+retry forever) and the swap pager keeps every page of that cluster (it treats a
+failed 128 KB cluster as failed in whole); zram then drops the copies it had
+already stored for that request, so no memory sits in dead slots. Unloading swaps the device off first and refuses (EBUSY/ENOMEM) if
 its contents do not fit back in memory.
 
 ## Loading at boot

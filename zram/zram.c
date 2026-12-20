@@ -25,6 +25,10 @@
  * a 4 byte header holding the compressed length and the algorithm that made
  * it, so the algorithm may be switched at run time and old pages still read.
  *
+ * The cap is charged with each item's class size plus an estimate of slab
+ * waste (see zram_class_charge()); the pageout daemon has a reserve of items
+ * in every zone (see zram_item_alloc()).
+ *
  * Items come from one zone per size class (128 byte steps up to 3072, plus
  * a 4096 byte class for pages that do not compress to 3/4 of a page). A page
  * that would not save at least a quarter is stored as is: the time spent
