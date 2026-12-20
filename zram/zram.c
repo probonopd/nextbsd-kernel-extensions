@@ -132,7 +132,13 @@ static u_int zram_auto_max_mb = 2048;
 SYSCTL_UINT(_kern_zram, OID_AUTO, auto_max_mb, CTLFLAG_RWTUN,
     &zram_auto_max_mb, 0, "Largest RAM in MB for which enable=2 turns it on");
 
-static u_int zram_size_pct = 50;
+/*
+ * As large as RAM: the swap pager keeps the slot of a page it has read back
+ * (and of every freed page until the kernel sends deletes), so the device
+ * needs far more slots than the compressed data has pages, or it reports
+ * "out of swap space" long before the memory cap is reached.
+ */
+static u_int zram_size_pct = 100;
 SYSCTL_UINT(_kern_zram, OID_AUTO, size_pct, CTLFLAG_RWTUN, &zram_size_pct, 0,
     "Device size in percent of RAM");
 
