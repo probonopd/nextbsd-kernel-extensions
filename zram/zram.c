@@ -14,8 +14,10 @@
  * The write path runs in the pageout thread when memory is short, so it must
  * not sleep and must not wait for memory. Storage therefore comes from UMA
  * zones taken with M_NOWAIT, and the compressors work in buffers allocated at
- * load; when memory or the cap is exhausted the write completes with ENOMEM
- * and the swap pager keeps the page.
+ * load; when memory or the cap is exhausted the write completes with EIO and
+ * the swap pager keeps the page. It must not be ENOMEM: GEOM resubmits a bio
+ * that fails with ENOMEM forever, which livelocks the pageout path (and the
+ * whole machine) once the cap is reached and nothing is ever freed.
  *
  * Page table: one word per 4 KB sector of the device. 0 is an empty slot, 1
  * a page of zeros (no storage), otherwise a pointer to an item, with bit 1
@@ -448,7 +450,7 @@ zram_write_page(uint64_t slot, const char *src)
 		zram_ctx_put(c);
 		if (item == NULL) {
 			atomic_add_long(&zr.rejected_writes, 1);
-			return (ENOMEM);
+			return (EIO);
 		}
 		entry = (uintptr_t)item;
 		atomic_add_long(&zr.payload_bytes, clen);
@@ -462,7 +464,7 @@ zram_write_page(uint64_t slot, const char *src)
 		item = zram_item_alloc(ZRAM_NCLASS);
 		if (item == NULL) {
 			atomic_add_long(&zr.rejected_writes, 1);
-			return (ENOMEM);
+			return (EIO);
 		}
 		bcopy(src, item, PAGE_SIZE);
 		entry = (uintptr_t)item | ZRAM_RAW;
