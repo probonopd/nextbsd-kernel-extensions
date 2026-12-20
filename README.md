@@ -43,9 +43,12 @@ its contents do not fit back in memory.
 
 ## Loading at boot
 
-kextd only loads a kext when a device personality matches; `Zram` has no
-hardware and no IOKitPersonalities, so nothing loads it by itself yet. See
-the open items in the pull request.
+`Zram` has no hardware, so its personality uses `IOProviderClass`
+`IOResources` (Darwin's always-present nub). kextd pushes it at boot and the
+kernel asks kextd to load the bundle at once; nothing to configure. Needs
+the kextd and kernel IOResources support (nextbsd-userland and
+nextbsd-kernel, branch `ioresources-match`). `IOResourceMatch` is accepted
+but not interpreted. The bundle must sit in `/System/Library/Extensions`.
 
 ## Building
 

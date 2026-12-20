@@ -65,7 +65,7 @@ jobs:
       - name: Wrap as Zram.kext
         run: |
           mkdir -p kexts
-          nbkm-zram/tools/ko2kext.sh -o kexts /tmp/ko-out/zram.ko Zram org.nextbsd.driver.Zram
+          nbkm-zram/tools/ko2kext.sh -o kexts -p nbkm-zram/tools/personalities.plist /tmp/ko-out/zram.ko Zram org.nextbsd.driver.Zram
           python3 nbkm-zram/tools/stamp-kernel-abi.py "$KERNEL_ABI_VERSION" "$KERNEL_BUILD_ID" kexts
 
       - uses: actions/upload-artifact@v4
