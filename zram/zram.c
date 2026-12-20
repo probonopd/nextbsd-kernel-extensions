@@ -208,7 +208,8 @@ struct zram_softc {
 	uint64_t	nslots;
 	uint64_t	size;		/* device size in bytes */
 	uint64_t	mem_limit;	/* cap for stored data in bytes */
-	u_long		item_bytes;	/* sum of the sizes of live items */
+	u_long		item_bytes;	/* sum of the class sizes of live items */
+	u_long		charged_bytes;	/* what the live items cost, slab waste included; the cap applies to this */
 	u_long		stored_pages;	/* pages held in items */
 	u_long		zero_pages;
 	u_long		raw_pages;
@@ -239,6 +240,8 @@ SYSCTL_ULONG(_kern_zram, OID_AUTO, zstd_pages, CTLFLAG_RD, &zr.zstd_pages, 0,
 SYSCTL_ULONG(_kern_zram, OID_AUTO, compressed_bytes, CTLFLAG_RD,
     &zr.payload_bytes, 0,
     "Bytes the stored pages occupy without size-class rounding (raw pages count 4096)");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, item_bytes, CTLFLAG_RD, &zr.item_bytes, 0,
+    "Sum of the size classes of the live items, in bytes");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, rejected_writes, CTLFLAG_RD,
     &zr.rejected_writes, 0, "Writes refused because the memory cap was hit");
 
@@ -259,13 +262,26 @@ sysctl_mem_used(SYSCTL_HANDLER_ARGS)
 {
 	uint64_t used;
 
-	used = (uint64_t)atomic_load_long(&zr.item_bytes) +
+	used = (uint64_t)atomic_load_long(&zr.charged_bytes) +
 	    zr.nslots * sizeof(zr.table[0]);
 	return (sysctl_handle_64(oidp, &used, 0, req));
 }
+
+static int
+sysctl_slab_overhead(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t over;
+
+	over = (uint64_t)atomic_load_long(&zr.charged_bytes) -
+	    (uint64_t)atomic_load_long(&zr.item_bytes);
+	return (sysctl_handle_64(oidp, &over, 0, req));
+}
+SYSCTL_PROC(_kern_zram, OID_AUTO, slab_overhead,
+    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, sysctl_slab_overhead,
+    "QU", "Estimated memory the slabs hold beyond the items, in bytes");
 SYSCTL_PROC(_kern_zram, OID_AUTO, mem_used,
     CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, sysctl_mem_used, "QU",
-    "Memory used by stored items (by size class) and the page table, in bytes");
+    "Memory the cap is measured on (stored items with slab overhead) plus the page table, in bytes");
 
 static struct mtx *
 zram_stripe(uint64_t slot)
@@ -305,24 +321,43 @@ zram_class_size(u_int class)
 }
 
 /*
- * Reserve the memory for an item against the cap before taking it, so a
- * burst of parallel writes cannot overshoot.
+ * What an item of a class really costs. UMA picks the slab layout so that at
+ * least 90% of a slab holds items (it uses several pages per slab for sizes
+ * that would waste more; UMA_MAX_WASTE), and the kernel offers no way to ask
+ * for the pages a zone holds. Counting only the class sizes would let the
+ * cap, which is meant to bound real memory, be exceeded by up to a ninth;
+ * charging size * 10 / 9 bounds it from above. The estimate is on the safe
+ * side: it makes the cap trigger a little early, never late.
+ */
+static size_t
+zram_class_charge(u_int class)
+{
+	return ((zram_class_size(class) * 10 + 8) / 9);
+}
+
+/*
+ * Charge the memory for an item against the cap before taking it, so a burst
+ * of parallel writes cannot overshoot.
  */
 static void *
 zram_item_alloc(u_int class)
 {
-	size_t sz;
+	size_t sz, charge;
 	void *item;
 
 	sz = zram_class_size(class);
-	if (atomic_fetchadd_long(&zr.item_bytes, sz) + sz > zr.mem_limit) {
-		atomic_subtract_long(&zr.item_bytes, sz);
+	charge = zram_class_charge(class);
+	if (atomic_fetchadd_long(&zr.charged_bytes, charge) + charge >
+	    zr.mem_limit) {
+		atomic_subtract_long(&zr.charged_bytes, charge);
 		return (NULL);
 	}
 	item = uma_zalloc(zr.zone[class], M_NOWAIT);
 	if (item == NULL) {
-		atomic_subtract_long(&zr.item_bytes, sz);
+		atomic_subtract_long(&zr.charged_bytes, charge);
+		return (NULL);
 	}
+	atomic_add_long(&zr.item_bytes, sz);
 	return (item);
 }
 
@@ -331,6 +366,7 @@ zram_item_free(u_int class, void *item)
 {
 	uma_zfree(zr.zone[class], item);
 	atomic_subtract_long(&zr.item_bytes, zram_class_size(class));
+	atomic_subtract_long(&zr.charged_bytes, zram_class_charge(class));
 }
 
 /* Called with the slot's previous contents, which nobody else can reach. */
