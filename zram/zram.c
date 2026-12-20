@@ -146,6 +146,11 @@ static u_int zram_mem_limit_pct = 25;
 SYSCTL_UINT(_kern_zram, OID_AUTO, mem_limit_pct, CTLFLAG_RWTUN,
     &zram_mem_limit_pct, 0, "Most RAM the stored data may use, in percent");
 
+static u_int zram_soft_limit_pct = 90;
+SYSCTL_UINT(_kern_zram, OID_AUTO, soft_limit_pct, CTLFLAG_RWTUN,
+    &zram_soft_limit_pct, 0,
+    "Above this percent of the memory cap only pages that compress to half a page or better are accepted; 100 = off");
+
 static u_int zram_size_mb;
 SYSCTL_UINT(_kern_zram, OID_AUTO, size_mb, CTLFLAG_RWTUN, &zram_size_mb, 0,
     "Device size in MB; overrides size_pct when not 0");
@@ -218,6 +223,7 @@ struct zram_softc {
 	uint64_t	nslots;
 	uint64_t	size;		/* device size in bytes */
 	uint64_t	mem_limit;	/* cap for stored data in bytes */
+	uint64_t	soft_limit;	/* above this, poorly compressing pages are refused */
 	u_long		item_bytes;	/* sum of the class sizes of live items */
 	u_long		charged_bytes;	/* what the live items cost, slab waste included; the cap applies to this */
 	u_long		stored_pages;	/* pages held in items */
@@ -227,6 +233,7 @@ struct zram_softc {
 	u_long		zstd_pages;
 	u_long		payload_bytes;	/* bytes the stored pages occupy */
 	u_long		rejected_writes;
+	u_long		soft_rejected;	/* writes refused by the soft limit only */
 	u_long		reserve_uses;	/* items that came out of the reserve */
 	u_long		reserve_bytes;	/* what the reserve holds back */
 	bool		swapped_on;
@@ -259,6 +266,9 @@ SYSCTL_ULONG(_kern_zram, OID_AUTO, reserve_bytes, CTLFLAG_RD,
 SYSCTL_ULONG(_kern_zram, OID_AUTO, reserve_uses, CTLFLAG_RD,
     &zr.reserve_uses, 0,
     "Items the pageout daemon had to take out of the reserve (memory was short)");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, soft_rejected, CTLFLAG_RD,
+    &zr.soft_rejected, 0,
+    "Writes refused only because the memory use was above the soft limit and the page compressed badly");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, rejected_writes, CTLFLAG_RD,
     &zr.rejected_writes, 0, "Writes refused because the memory cap was hit");
 
@@ -513,6 +523,21 @@ zram_compress(struct zram_ctx *c, u_int algo, const char *src)
 	return (n);
 }
 
+/*
+ * Near the cap the device would fill up with whatever arrives first. Pages
+ * that compress to half a page or better stretch the remaining room the
+ * furthest and are what makes swapping to RAM worthwhile, so above the soft
+ * limit only those are taken; raw pages and poor compressions are refused
+ * (the pager keeps them in RAM and picks other candidates). Once the cap is
+ * full nothing but the OOM killer is left, so this delays that point.
+ */
+static bool
+zram_soft_refuse(size_t itemsize)
+{
+	return (itemsize > PAGE_SIZE / 2 &&
+	    atomic_load_long(&zr.charged_bytes) > zr.soft_limit);
+}
+
 static int
 zram_write_page(uint64_t slot, const char *src, bool pageout)
 {
@@ -533,6 +558,12 @@ zram_write_page(uint64_t slot, const char *src, bool pageout)
 	c = zram_ctx_get();
 	clen = zram_compress(c, algo, src);
 	if (clen != 0 && clen <= ZRAM_MAX_CLEN) {
+		if (zram_soft_refuse(clen + ZRAM_HDR)) {
+			zram_ctx_put(c);
+			atomic_add_long(&zr.soft_rejected, 1);
+			atomic_add_long(&zr.rejected_writes, 1);
+			return (EIO);
+		}
 		item = zram_item_alloc(zram_class_of(clen + ZRAM_HDR),
 		    pageout);
 		if (item != NULL) {
@@ -556,6 +587,11 @@ zram_write_page(uint64_t slot, const char *src, bool pageout)
 		}
 	} else {
 		zram_ctx_put(c);
+		if (zram_soft_refuse(PAGE_SIZE)) {
+			atomic_add_long(&zr.soft_rejected, 1);
+			atomic_add_long(&zr.rejected_writes, 1);
+			return (EIO);
+		}
 		item = zram_item_alloc(ZRAM_NCLASS, pageout);
 		if (item == NULL) {
 			atomic_add_long(&zr.rejected_writes, 1);
@@ -821,6 +857,7 @@ zram_create(void)
 		return (EINVAL);
 	}
 	zr.nslots = zr.size / PAGE_SIZE;
+	zr.soft_limit = zr.mem_limit / 100 * MIN(zram_soft_limit_pct, 100);
 
 	/* The tunable may hold a name we do not know. */
 	zram_algo = zram_parse_algo(zram_algorithm);
