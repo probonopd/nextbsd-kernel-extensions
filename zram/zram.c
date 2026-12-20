@@ -158,6 +158,16 @@ SYSCTL_UINT(_kern_zram, OID_AUTO, mem_limit_mb, CTLFLAG_RWTUN,
  * The algorithm for new writes. The string is what the user sees; the
  * number is what the write path reads, so a write never parses text.
  */
+/*
+ * Memory held back for the pageout daemon, see zram_item_alloc(). 0 = chosen
+ * at load: 1/256 of RAM, at least 1.5 MB (one full 32 page cluster of any
+ * size class) and at most 4 MB.
+ */
+static u_int zram_reserve_kb;
+SYSCTL_UINT(_kern_zram, OID_AUTO, reserve_kb, CTLFLAG_RWTUN,
+    &zram_reserve_kb, 0,
+    "Memory kept free for pageout writes, in KB; 0 = automatic (RAM/256, 1.5 to 4 MB)");
+
 static char zram_algorithm[ZRAM_ALGO_MAX] = "lz4";
 static u_int zram_algo = ZRAM_LZ4;
 
@@ -217,6 +227,8 @@ struct zram_softc {
 	u_long		zstd_pages;
 	u_long		payload_bytes;	/* bytes the stored pages occupy */
 	u_long		rejected_writes;
+	u_long		reserve_uses;	/* items that came out of the reserve */
+	u_long		reserve_bytes;	/* what the reserve holds back */
 	bool		swapped_on;
 	struct mtx	stripe[ZRAM_NSTRIPES];
 };
@@ -242,6 +254,11 @@ SYSCTL_ULONG(_kern_zram, OID_AUTO, compressed_bytes, CTLFLAG_RD,
     "Bytes the stored pages occupy without size-class rounding (raw pages count 4096)");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, item_bytes, CTLFLAG_RD, &zr.item_bytes, 0,
     "Sum of the size classes of the live items, in bytes");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, reserve_bytes, CTLFLAG_RD,
+    &zr.reserve_bytes, 0, "Memory held back for pageout writes, in bytes");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, reserve_uses, CTLFLAG_RD,
+    &zr.reserve_uses, 0,
+    "Items the pageout daemon had to take out of the reserve (memory was short)");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, rejected_writes, CTLFLAG_RD,
     &zr.rejected_writes, 0, "Writes refused because the memory cap was hit");
 
@@ -276,6 +293,23 @@ sysctl_slab_overhead(SYSCTL_HANDLER_ARGS)
 	    (uint64_t)atomic_load_long(&zr.item_bytes);
 	return (sysctl_handle_64(oidp, &over, 0, req));
 }
+
+static int
+sysctl_mem_used_total(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t used;
+
+	/*
+	 * An upper bound: reserve items that were handed out are counted in
+	 * the charged bytes as well.
+	 */
+	used = (uint64_t)atomic_load_long(&zr.charged_bytes) +
+	    zr.nslots * sizeof(zr.table[0]) + zr.reserve_bytes;
+	return (sysctl_handle_64(oidp, &used, 0, req));
+}
+SYSCTL_PROC(_kern_zram, OID_AUTO, mem_used_total,
+    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, sysctl_mem_used_total,
+    "QU", "Everything the device holds: mem_used plus the pageout reserve, in bytes");
 SYSCTL_PROC(_kern_zram, OID_AUTO, slab_overhead,
     CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, sysctl_slab_overhead,
     "QU", "Estimated memory the slabs hold beyond the items, in bytes");
@@ -338,9 +372,21 @@ zram_class_charge(u_int class)
 /*
  * Charge the memory for an item against the cap before taking it, so a burst
  * of parallel writes cannot overshoot.
+ *
+ * The pageout daemon calls this when free memory is low, which is just when
+ * a new slab cannot be had from the page allocator without privilege. A write
+ * that fails then makes pageout stall or the OOM killer fire although the cap
+ * has room. Each zone therefore holds back a few items (uma_zone_reserve()),
+ * which only an allocation that says M_USE_RESERVE may take; the reserve is
+ * taken only after a normal allocation failed, so it is refilled by the next
+ * normal one (UMA grows a new slab whenever the free items are at or below
+ * the reserve) and is not eaten while memory is plentiful. "pageout" is a
+ * write of the swap pager (BIO_SWAP) or a thread of the pageout process, the
+ * same test the swap pager uses for its own M_USE_RESERVE allocations; any
+ * other writer (there is none today) must not drain it.
  */
 static void *
-zram_item_alloc(u_int class)
+zram_item_alloc(u_int class, bool pageout)
 {
 	size_t sz, charge;
 	void *item;
@@ -353,6 +399,12 @@ zram_item_alloc(u_int class)
 		return (NULL);
 	}
 	item = uma_zalloc(zr.zone[class], M_NOWAIT);
+	if (item == NULL && pageout) {
+		item = uma_zalloc(zr.zone[class], M_NOWAIT | M_USE_RESERVE);
+		if (item != NULL) {
+			atomic_add_long(&zr.reserve_uses, 1);
+		}
+	}
 	if (item == NULL) {
 		atomic_subtract_long(&zr.charged_bytes, charge);
 		return (NULL);
@@ -462,7 +514,7 @@ zram_compress(struct zram_ctx *c, u_int algo, const char *src)
 }
 
 static int
-zram_write_page(uint64_t slot, const char *src)
+zram_write_page(uint64_t slot, const char *src, bool pageout)
 {
 	struct zram_ctx *c;
 	struct zram_hdr *hdr;
@@ -481,7 +533,8 @@ zram_write_page(uint64_t slot, const char *src)
 	c = zram_ctx_get();
 	clen = zram_compress(c, algo, src);
 	if (clen != 0 && clen <= ZRAM_MAX_CLEN) {
-		item = zram_item_alloc(zram_class_of(clen + ZRAM_HDR));
+		item = zram_item_alloc(zram_class_of(clen + ZRAM_HDR),
+		    pageout);
 		if (item != NULL) {
 			hdr = (struct zram_hdr *)c->buf;
 			hdr->clen = clen;
@@ -503,7 +556,7 @@ zram_write_page(uint64_t slot, const char *src)
 		}
 	} else {
 		zram_ctx_put(c);
-		item = zram_item_alloc(ZRAM_NCLASS);
+		item = zram_item_alloc(ZRAM_NCLASS, pageout);
 		if (item == NULL) {
 			atomic_add_long(&zr.rejected_writes, 1);
 			return (EIO);
@@ -610,6 +663,7 @@ static void
 zram_start(struct bio *bp)
 {
 	uint64_t slot, n, i;
+	bool pageout;
 	int error;
 
 	switch (bp->bio_cmd) {
@@ -649,6 +703,7 @@ zram_start(struct bio *bp)
 	slot = bp->bio_offset / PAGE_SIZE;
 	n = bp->bio_length / PAGE_SIZE;
 	error = 0;
+	pageout = (bp->bio_flags & BIO_SWAP) != 0 || curproc == pageproc;
 	for (i = 0; i < n && error == 0; i++) {
 		switch (bp->bio_cmd) {
 		case BIO_READ:
@@ -657,7 +712,7 @@ zram_start(struct bio *bp)
 			break;
 		case BIO_WRITE:
 			error = zram_write_page(slot + i,
-			    bp->bio_data + i * PAGE_SIZE);
+			    bp->bio_data + i * PAGE_SIZE, pageout);
 			break;
 		case BIO_DELETE:
 			zram_release_entry(zram_swap_slot(slot + i, 0));
@@ -744,9 +799,9 @@ zram_ctx_init(struct zram_ctx *c, size_t zcsize, size_t zdsize)
 static int
 zram_create(void)
 {
-	uint64_t ram, limit;
-	size_t zcsize, zdsize;
-	u_int i;
+	uint64_t ram, limit, reserve;
+	size_t zcsize, zdsize, classsum;
+	u_int i, nres;
 
 	ram = zram_ram_bytes();
 	if (zram_size_mb != 0) {
@@ -816,11 +871,30 @@ zram_create(void)
 	 * caches of idle CPUs while the system is short of memory. The cap
 	 * itself is enforced by zram_item_alloc() over all classes.
 	 */
+	if (zram_reserve_kb != 0) {
+		reserve = (uint64_t)zram_reserve_kb << 10;
+	} else {
+		reserve = MIN(MAX(ram / 256, (uint64_t)1536 << 10),
+		    (uint64_t)4096 << 10);
+	}
+	classsum = 0;
+	for (i = 0; i <= ZRAM_NCLASS; i++) {
+		classsum += zram_class_size(i);
+	}
+	/* The same number of items in every class, at least one. */
+	nres = MAX(reserve / classsum, 1);
+	zr.reserve_bytes = (u_long)nres * classsum;
 	for (i = 0; i <= ZRAM_NCLASS; i++) {
 		snprintf(zr.zname[i], sizeof(zr.zname[i]), "zram%zu",
 		    zram_class_size(i));
 		zr.zone[i] = uma_zcreate(zr.zname[i], zram_class_size(i), NULL,
 		    NULL, NULL, NULL, sizeof(uint64_t) - 1, UMA_ZONE_NOBUCKET);
+		/*
+		 * Before the first allocation (UMA requires a cold zone), and
+		 * the memory is taken now, at load, where waiting is allowed.
+		 */
+		uma_zone_reserve(zr.zone[i], nres);
+		uma_prealloc(zr.zone[i], nres);
 	}
 
 	g_topology_lock();
