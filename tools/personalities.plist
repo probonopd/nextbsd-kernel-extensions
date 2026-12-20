@@ -4,6 +4,8 @@
 		<dict>
 			<key>CFBundleIdentifier</key>
 			<string>org.nextbsd.driver.Zram</string>
+			<key>IOClass</key>
+			<string>Zram</string>
 			<key>IOProviderClass</key>
 			<string>IOResources</string>
 			<key>IOResourceMatch</key>
