@@ -29,8 +29,13 @@ T=${1:?usage: fetch-kernel-sdk.sh <target> [dest]}
 DEST=${2:-/opt/kernel-sdk}
 
 tmp=$(mktemp -d)
-gh release download continuous -R nextbsd/nextbsd-kernel \
-	--pattern "kernel-sdk-$T.tar.gz" --dir "$tmp" --clobber
+# Test branch only: build against the SDK of a fork's kernel run that
+# carries patches the continuous release does not have yet.
+KRUN=probonopd/nextbsd-kernel:50693384063
+aid=$(gh api "repos/${KRUN%%:*}/actions/runs/${KRUN#*:}/artifacts" \
+	-q ".artifacts[]|select(.name==\"kernel-sdk-$T\")|.id")
+gh api "repos/${KRUN%%:*}/actions/artifacts/$aid/zip" > "$tmp/sdk.zip"
+python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$tmp/sdk.zip" "$tmp"
 mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST"
 tar -C "$tmp" -xzf "$tmp/kernel-sdk-$T.tar.gz"
