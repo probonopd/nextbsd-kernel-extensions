@@ -628,8 +628,28 @@ zram_start(struct bio *bp)
 			break;
 		}
 	}
+	if (error != 0 && bp->bio_cmd == BIO_WRITE) {
+		/*
+		 * The swap pager treats a failed cluster as failed in whole
+		 * (swp_pager_async_iodone() looks at the error only, never at
+		 * bio_completed): every page of it is made dirty-active again
+		 * and stays in RAM, so none of the copies stored here by this
+		 * bio, nor any older copy in these slots, will ever be read.
+		 * Dropping them returns the memory now, when it is short, and
+		 * keeps them from counting against the cap until the pages
+		 * are written again.
+		 */
+		for (i = 0; i < n; i++) {
+			zram_release_entry(zram_swap_slot(slot + i, 0));
+		}
+	}
 	if (error == 0) {
 		bp->bio_completed = bp->bio_length;
+		bp->bio_resid = 0;
+	} else {
+		/* Nothing of a failed request remains stored or read. */
+		bp->bio_completed = 0;
+		bp->bio_resid = bp->bio_length;
 	}
 	g_io_deliver(bp, error);
 }
