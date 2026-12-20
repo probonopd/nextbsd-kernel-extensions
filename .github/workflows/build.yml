@@ -1,0 +1,74 @@
+name: Build zram kext
+on:
+  repository_dispatch:
+    types: [kernel-updated]
+  push:
+    paths:
+      - 'zram/**'
+      - 'tools/**'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'zram/**'
+      - 'tools/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+# The module needs swapon_path()/swapoff_path() from nextbsd-kernel patch
+# 0136; the build fails against a kernel SDK that predates it, on purpose.
+jobs:
+  zram:
+    name: zram kext (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: amd64
+            target_arch: amd64
+          - target: arm64
+            target_arch: aarch64
+    container:
+      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: nbkm-zram
+
+      - name: Kernel SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCHED_SHA: ${{ github.event.client_payload.sha }}
+        run: nbkm-zram/tools/fetch-kernel-sdk.sh ${{ matrix.target }}
+
+      - name: Host build tools
+        run: |
+          cd /usr/src
+          ./tools/build/make.py \
+            --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} \
+            kernel-toolchain -j"$(nproc)"
+
+      - name: Build zram.ko
+        run: |
+          set -e
+          mkdir -p /tmp/ko-out
+          cp -R nbkm-zram/zram /tmp/zram
+          cd /usr/src
+          ./tools/build/make.py \
+            --cross-bindir="${CROSS_BINDIR}" \
+            TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=NEXTBSD \
+            buildenv BUILDENV_SHELL="make -C /tmp/zram SYSDIR=${KERNEL_SDK}/sys"
+          cp /tmp/zram/zram.ko /tmp/ko-out/
+
+      - name: Wrap as Zram.kext
+        run: |
+          mkdir -p kexts
+          nbkm-zram/tools/ko2kext.sh -o kexts /tmp/ko-out/zram.ko Zram org.nextbsd.driver.Zram
+          python3 nbkm-zram/tools/stamp-kernel-abi.py "$KERNEL_ABI_VERSION" "$KERNEL_BUILD_ID" kexts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zram.kext-${{ matrix.target }}
+          path: kexts/Zram.kext
