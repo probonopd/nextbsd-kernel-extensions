@@ -5,22 +5,38 @@
  */
 
 /*
- * zram0: a swap device that lives in RAM.
+ * zram0: a swap device that lives in RAM, holding its pages compressed.
  *
  * On a machine with 1 or 2 GB, swapping to an SD card makes the desktop
  * stall for seconds; swapping to a slice of RAM that holds the pages
- * compressed is far faster and effectively enlarges the memory. This file is
- * the plumbing without the compression yet: pages are stored as they are, so
- * the sizing, the memory cap and the swap integration can be tested before
- * the compressor is added.
+ * compressed is far faster and effectively enlarges the memory.
  *
  * The write path runs in the pageout thread when memory is short, so it must
- * not sleep and must not wait for memory. Storage therefore comes from a UMA
- * zone with a hard item cap, taken with M_NOWAIT; when that fails the write
- * completes with ENOMEM and the swap pager keeps the page.
+ * not sleep and must not wait for memory. Storage therefore comes from UMA
+ * zones taken with M_NOWAIT, and the compressors work in buffers allocated at
+ * load; when memory or the cap is exhausted the write completes with ENOMEM
+ * and the swap pager keeps the page.
  *
- * The page table has one pointer per 4 KB sector of the device. A zero page
- * is recorded by a marker and costs no item.
+ * Page table: one word per 4 KB sector of the device. 0 is an empty slot, 1
+ * a page of zeros (no storage), otherwise a pointer to an item, with bit 1
+ * set when the item is the page uncompressed. A compressed item starts with
+ * a 4 byte header holding the compressed length and the algorithm that made
+ * it, so the algorithm may be switched at run time and old pages still read.
+ *
+ * Items come from one zone per size class (128 byte steps up to 3072, plus
+ * a 4096 byte class for pages that do not compress to 3/4 of a page). A page
+ * that would not save at least a quarter is stored as is: the time spent
+ * decompressing it later would buy nothing.
+ *
+ * Compressor state: lz4 and zstd need tens of KB of scratch each, far too
+ * much for the kernel stack, and must not be allocated in the I/O path. So
+ * there is one set of buffers (a "worker context") per CPU, allocated at
+ * load. A context is guarded by a mutex rather than by pinning the thread or
+ * a critical section: zstd takes over 100 us per page on a Cortex-A53, which
+ * is too long to keep preemption off, and a thread that is preempted while
+ * holding its context only makes a thread of the same CPU try another one.
+ * Callers start at the context of their own CPU (no contention in the common
+ * case) and take the first free one.
  *
  * The swap pager sends no BIO_DELETE, so the kernel (patch 0136) calls
  * zram_free_range() when it frees swap blocks; without it a swapped-in page
@@ -38,6 +54,8 @@
 #include <sys/sysctl.h>
 #include <sys/limits.h>
 #include <sys/proc.h>
+#include <sys/pcpu.h>
+#include <sys/smp.h>
 #include <sys/types.h>
 #include <machine/atomic.h>
 
@@ -47,19 +65,58 @@
 
 #include <geom/geom.h>
 
+#include "lz4.h"
+#include "zram_zstd.h"
+
 #define	ZRAM_NAME	"zram0"
 #define	ZRAM_PATH	"/dev/" ZRAM_NAME
 #define	ZRAM_NSTRIPES	64
-/* A page that is all zeros; never a valid item pointer. */
-#define	ZRAM_ZERO	((void *)1)
 #define	ZRAM_ALGO_MAX	16
+
+/* Page table words. */
+#define	ZRAM_ZERO	((uintptr_t)1)
+#define	ZRAM_RAW	((uintptr_t)2)
+#define	ZRAM_TAGS	((uintptr_t)7)
+
+/*
+ * Size classes. Item sizes include the header; the last class (index
+ * ZRAM_NCLASS) holds raw pages and has no header.
+ */
+#define	ZRAM_CLASS_STEP	128
+#define	ZRAM_NCLASS	24
+#define	ZRAM_MAX_ITEM	(ZRAM_CLASS_STEP * ZRAM_NCLASS)	/* 3072 */
+#define	ZRAM_HDR	4
+#define	ZRAM_MAX_CLEN	(ZRAM_MAX_ITEM - ZRAM_HDR)
+
+#define	ZRAM_LZ4	1
+#define	ZRAM_ZSTD	2
+#define	ZRAM_ZSTD_LEVEL	1
+
+struct zram_hdr {
+	uint16_t	clen;
+	uint8_t		algo;
+	uint8_t		pad;
+};
+
+CTASSERT(sizeof(struct zram_hdr) == ZRAM_HDR);
 
 static MALLOC_DEFINE(M_ZRAM, "zram", "compressed RAM swap");
 
+/* One set of compressor buffers; see the comment at the top. */
+struct zram_ctx {
+	struct mtx	mtx;
+	void		*lz4;		/* LZ4_stream_t */
+	ZSTD_CCtx	*zcctx;
+	ZSTD_DCtx	*zdctx;
+	char		*buf;		/* one header plus ZRAM_MAX_CLEN */
+	void		*zcmem;
+	void		*zdmem;
+};
+
 /*
  * Tunables. They are read when the module loads (kenv, so loader.conf or
- * cmdline.txt on the Pi) and changing them later only takes effect at the
- * next load.
+ * cmdline.txt on the Pi); all but the algorithm only take effect at the next
+ * load.
  */
 static SYSCTL_NODE(_kern, OID_AUTO, zram, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Compressed RAM swap");
@@ -72,10 +129,6 @@ SYSCTL_INT(_kern_zram, OID_AUTO, enable, CTLFLAG_RWTUN, &zram_enable, 0,
 static u_int zram_auto_max_mb = 2048;
 SYSCTL_UINT(_kern_zram, OID_AUTO, auto_max_mb, CTLFLAG_RWTUN,
     &zram_auto_max_mb, 0, "Largest RAM in MB for which enable=2 turns it on");
-
-static char zram_algorithm[ZRAM_ALGO_MAX] = "lz4";
-SYSCTL_STRING(_kern_zram, OID_AUTO, algorithm, CTLFLAG_RWTUN, zram_algorithm,
-    sizeof(zram_algorithm), "Compression algorithm (lz4 or zstd; unused yet)");
 
 static u_int zram_size_pct = 50;
 SYSCTL_UINT(_kern_zram, OID_AUTO, size_pct, CTLFLAG_RWTUN, &zram_size_pct, 0,
@@ -93,16 +146,67 @@ static u_int zram_mem_limit_mb;
 SYSCTL_UINT(_kern_zram, OID_AUTO, mem_limit_mb, CTLFLAG_RWTUN,
     &zram_mem_limit_mb, 0, "Memory cap in MB; overrides mem_limit_pct when not 0");
 
+/*
+ * The algorithm for new writes. The string is what the user sees; the
+ * number is what the write path reads, so a write never parses text.
+ */
+static char zram_algorithm[ZRAM_ALGO_MAX] = "lz4";
+static u_int zram_algo = ZRAM_LZ4;
+
+static int
+zram_parse_algo(const char *name)
+{
+	if (strcmp(name, "lz4") == 0) {
+		return (ZRAM_LZ4);
+	}
+	if (strcmp(name, "zstd") == 0) {
+		return (ZRAM_ZSTD);
+	}
+	return (0);
+}
+
+static int
+sysctl_algorithm(SYSCTL_HANDLER_ARGS)
+{
+	char name[ZRAM_ALGO_MAX];
+	int algo, error;
+
+	strlcpy(name, zram_algorithm, sizeof(name));
+	error = sysctl_handle_string(oidp, name, sizeof(name), req);
+	if (error != 0 || req->newptr == NULL) {
+		return (error);
+	}
+	algo = zram_parse_algo(name);
+	if (algo == 0) {
+		return (EINVAL);
+	}
+	strlcpy(zram_algorithm, name, sizeof(zram_algorithm));
+	atomic_store_int(&zram_algo, algo);
+	return (0);
+}
+SYSCTL_PROC(_kern_zram, OID_AUTO, algorithm,
+    CTLTYPE_STRING | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, zram_algorithm,
+    sizeof(zram_algorithm), sysctl_algorithm, "A",
+    "Compression algorithm for new writes (lz4 or zstd)");
+
 struct zram_softc {
 	struct g_geom	*gp;
 	struct g_provider *pp;
-	uma_zone_t	zone;
-	void		**table;
+	uma_zone_t	zone[ZRAM_NCLASS + 1];
+	char		zname[ZRAM_NCLASS + 1][12];
+	uintptr_t	*table;
+	struct zram_ctx	*ctx;
+	u_int		nctx;
 	uint64_t	nslots;
 	uint64_t	size;		/* device size in bytes */
 	uint64_t	mem_limit;	/* cap for stored data in bytes */
-	u_long		stored_pages;
+	u_long		item_bytes;	/* sum of the sizes of live items */
+	u_long		stored_pages;	/* pages held in items */
 	u_long		zero_pages;
+	u_long		raw_pages;
+	u_long		lz4_pages;
+	u_long		zstd_pages;
+	u_long		payload_bytes;	/* bytes the stored pages occupy */
 	u_long		rejected_writes;
 	bool		swapped_on;
 	struct mtx	stripe[ZRAM_NSTRIPES];
@@ -115,24 +219,45 @@ SYSCTL_U64(_kern_zram, OID_AUTO, device_size, CTLFLAG_RD, &zr.size, 0,
 SYSCTL_U64(_kern_zram, OID_AUTO, mem_limit, CTLFLAG_RD, &zr.mem_limit, 0,
     "Memory cap in bytes");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, stored_pages, CTLFLAG_RD,
-    &zr.stored_pages, 0, "Pages stored in items");
+    &zr.stored_pages, 0, "Pages stored in items (compressed or raw)");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, zero_pages, CTLFLAG_RD, &zr.zero_pages, 0,
     "Zero pages held as a marker");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, raw_pages, CTLFLAG_RD, &zr.raw_pages, 0,
+    "Pages stored uncompressed because they did not compress well enough");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, lz4_pages, CTLFLAG_RD, &zr.lz4_pages, 0,
+    "Pages held compressed with lz4");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, zstd_pages, CTLFLAG_RD, &zr.zstd_pages, 0,
+    "Pages held compressed with zstd");
+SYSCTL_ULONG(_kern_zram, OID_AUTO, compressed_bytes, CTLFLAG_RD,
+    &zr.payload_bytes, 0,
+    "Bytes the stored pages occupy without size-class rounding (raw pages count 4096)");
 SYSCTL_ULONG(_kern_zram, OID_AUTO, rejected_writes, CTLFLAG_RD,
     &zr.rejected_writes, 0, "Writes refused because the memory cap was hit");
+
+static int
+sysctl_orig_bytes(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t n;
+
+	n = (uint64_t)atomic_load_long(&zr.stored_pages) * PAGE_SIZE;
+	return (sysctl_handle_64(oidp, &n, 0, req));
+}
+SYSCTL_PROC(_kern_zram, OID_AUTO, orig_data_bytes,
+    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, sysctl_orig_bytes,
+    "QU", "Uncompressed size of the pages held in items, in bytes");
 
 static int
 sysctl_mem_used(SYSCTL_HANDLER_ARGS)
 {
 	uint64_t used;
 
-	used = (uint64_t)atomic_load_long(&zr.stored_pages) * PAGE_SIZE +
-	    zr.nslots * sizeof(void *);
+	used = (uint64_t)atomic_load_long(&zr.item_bytes) +
+	    zr.nslots * sizeof(zr.table[0]);
 	return (sysctl_handle_64(oidp, &used, 0, req));
 }
 SYSCTL_PROC(_kern_zram, OID_AUTO, mem_used,
     CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, sysctl_mem_used, "QU",
-    "Memory used by stored data and the page table, in bytes");
+    "Memory used by stored items (by size class) and the page table, in bytes");
 
 static struct mtx *
 zram_stripe(uint64_t slot)
@@ -155,71 +280,267 @@ zram_page_is_zero(const void *page)
 	return (true);
 }
 
-static void
-zram_release_item(void *item)
+/* Index of the smallest class that holds an item of this many bytes. */
+static u_int
+zram_class_of(size_t itemsize)
 {
-	if (item == NULL) {
-		return;
-	}
-	if (item == ZRAM_ZERO) {
-		atomic_subtract_long(&zr.zero_pages, 1);
-	} else {
-		uma_zfree(zr.zone, item);
-		atomic_subtract_long(&zr.stored_pages, 1);
-	}
+	return ((itemsize + ZRAM_CLASS_STEP - 1) / ZRAM_CLASS_STEP - 1);
 }
 
-static void *
-zram_swap_slot(uint64_t slot, void *item)
+static size_t
+zram_class_size(u_int class)
 {
-	void *old;
+	if (class == ZRAM_NCLASS) {
+		return (PAGE_SIZE);
+	}
+	return ((size_t)(class + 1) * ZRAM_CLASS_STEP);
+}
+
+/*
+ * Reserve the memory for an item against the cap before taking it, so a
+ * burst of parallel writes cannot overshoot.
+ */
+static void *
+zram_item_alloc(u_int class)
+{
+	size_t sz;
+	void *item;
+
+	sz = zram_class_size(class);
+	if (atomic_fetchadd_long(&zr.item_bytes, sz) + sz > zr.mem_limit) {
+		atomic_subtract_long(&zr.item_bytes, sz);
+		return (NULL);
+	}
+	item = uma_zalloc(zr.zone[class], M_NOWAIT);
+	if (item == NULL) {
+		atomic_subtract_long(&zr.item_bytes, sz);
+	}
+	return (item);
+}
+
+static void
+zram_item_free(u_int class, void *item)
+{
+	uma_zfree(zr.zone[class], item);
+	atomic_subtract_long(&zr.item_bytes, zram_class_size(class));
+}
+
+/* Called with the slot's previous contents, which nobody else can reach. */
+static void
+zram_release_entry(uintptr_t entry)
+{
+	struct zram_hdr *hdr;
+
+	if (entry == 0) {
+		return;
+	}
+	if (entry == ZRAM_ZERO) {
+		atomic_subtract_long(&zr.zero_pages, 1);
+		return;
+	}
+	atomic_subtract_long(&zr.stored_pages, 1);
+	if ((entry & ZRAM_RAW) != 0) {
+		atomic_subtract_long(&zr.raw_pages, 1);
+		atomic_subtract_long(&zr.payload_bytes, PAGE_SIZE);
+		zram_item_free(ZRAM_NCLASS, (void *)(entry & ~ZRAM_TAGS));
+		return;
+	}
+	hdr = (struct zram_hdr *)(entry & ~ZRAM_TAGS);
+	if (hdr->algo == ZRAM_LZ4) {
+		atomic_subtract_long(&zr.lz4_pages, 1);
+	} else {
+		atomic_subtract_long(&zr.zstd_pages, 1);
+	}
+	atomic_subtract_long(&zr.payload_bytes, hdr->clen);
+	zram_item_free(zram_class_of(hdr->clen + ZRAM_HDR), hdr);
+}
+
+static uintptr_t
+zram_swap_slot(uint64_t slot, uintptr_t entry)
+{
+	uintptr_t old;
 
 	mtx_lock(zram_stripe(slot));
 	old = zr.table[slot];
-	zr.table[slot] = item;
+	zr.table[slot] = entry;
 	mtx_unlock(zram_stripe(slot));
 	return (old);
+}
+
+static struct zram_ctx *
+zram_ctx_get(void)
+{
+	struct zram_ctx *c;
+	u_int i, start;
+
+	start = curcpu % zr.nctx;
+	for (i = 0; i < zr.nctx; i++) {
+		c = &zr.ctx[(start + i) % zr.nctx];
+		if (mtx_trylock(&c->mtx)) {
+			return (c);
+		}
+	}
+	c = &zr.ctx[start];
+	mtx_lock(&c->mtx);
+	return (c);
+}
+
+static void
+zram_ctx_put(struct zram_ctx *c)
+{
+	mtx_unlock(&c->mtx);
+}
+
+/*
+ * Compress into the context buffer, after the header. Returns the length,
+ * or 0 when the page does not fit in a class (incompressible) or the
+ * compressor failed; both end up stored raw.
+ */
+static size_t
+zram_compress(struct zram_ctx *c, u_int algo, const char *src)
+{
+	char *dst;
+	size_t n;
+
+	dst = c->buf + ZRAM_HDR;
+	if (algo == ZRAM_LZ4) {
+		/* Returns 0 when the output would exceed the capacity. */
+		return ((size_t)LZ4_compress_fast_extState(c->lz4, src, dst,
+		    PAGE_SIZE, ZRAM_MAX_CLEN, 1));
+	}
+	n = ZSTD_compressCCtx(c->zcctx, dst, ZRAM_MAX_CLEN, src, PAGE_SIZE,
+	    ZRAM_ZSTD_LEVEL);
+	if (ZSTD_isError(n)) {
+		/* Destination too small is the normal outcome for random data. */
+		return (0);
+	}
+	return (n);
 }
 
 static int
 zram_write_page(uint64_t slot, const char *src)
 {
-	void *item, *old;
+	struct zram_ctx *c;
+	struct zram_hdr *hdr;
+	uintptr_t entry;
+	u_int algo;
+	size_t clen;
+	void *item;
 
 	if (zram_page_is_zero(src)) {
-		item = ZRAM_ZERO;
 		atomic_add_long(&zr.zero_pages, 1);
+		zram_release_entry(zram_swap_slot(slot, ZRAM_ZERO));
+		return (0);
+	}
+
+	algo = atomic_load_int(&zram_algo);
+	c = zram_ctx_get();
+	clen = zram_compress(c, algo, src);
+	if (clen != 0 && clen <= ZRAM_MAX_CLEN) {
+		item = zram_item_alloc(zram_class_of(clen + ZRAM_HDR));
+		if (item != NULL) {
+			hdr = (struct zram_hdr *)c->buf;
+			hdr->clen = clen;
+			hdr->algo = algo;
+			hdr->pad = 0;
+			bcopy(c->buf, item, clen + ZRAM_HDR);
+		}
+		zram_ctx_put(c);
+		if (item == NULL) {
+			atomic_add_long(&zr.rejected_writes, 1);
+			return (ENOMEM);
+		}
+		entry = (uintptr_t)item;
+		atomic_add_long(&zr.payload_bytes, clen);
+		if (algo == ZRAM_LZ4) {
+			atomic_add_long(&zr.lz4_pages, 1);
+		} else {
+			atomic_add_long(&zr.zstd_pages, 1);
+		}
 	} else {
-		item = uma_zalloc(zr.zone, M_NOWAIT);
+		zram_ctx_put(c);
+		item = zram_item_alloc(ZRAM_NCLASS);
 		if (item == NULL) {
 			atomic_add_long(&zr.rejected_writes, 1);
 			return (ENOMEM);
 		}
 		bcopy(src, item, PAGE_SIZE);
-		atomic_add_long(&zr.stored_pages, 1);
+		entry = (uintptr_t)item | ZRAM_RAW;
+		atomic_add_long(&zr.raw_pages, 1);
+		atomic_add_long(&zr.payload_bytes, PAGE_SIZE);
 	}
-	old = zram_swap_slot(slot, item);
-	zram_release_item(old);
+	atomic_add_long(&zr.stored_pages, 1);
+	zram_release_entry(zram_swap_slot(slot, entry));
 	return (0);
 }
 
-static void
+static int
 zram_read_page(uint64_t slot, char *dst)
 {
-	void *item;
+	struct zram_ctx *c;
+	struct zram_hdr *hdr;
+	uintptr_t entry;
+	size_t n;
 
 	/*
-	 * The copy is made under the stripe lock: a concurrent free of the
-	 * same slot would otherwise return the item under our feet.
+	 * The copy out of the item is made under the stripe lock: a concurrent
+	 * free of the same slot would otherwise return the item under our
+	 * feet. A compressed item is copied to the context buffer and
+	 * decompressed after the stripe lock is dropped, so that the
+	 * decompression (slow for zstd) does not block writers of the other
+	 * slots of the stripe.
 	 */
-	mtx_lock(zram_stripe(slot));
-	item = zr.table[slot];
-	if (item == NULL || item == ZRAM_ZERO) {
-		bzero(dst, PAGE_SIZE);
-	} else {
-		bcopy(item, dst, PAGE_SIZE);
+	for (;;) {
+		mtx_lock(zram_stripe(slot));
+		entry = zr.table[slot];
+		if (entry == 0 || entry == ZRAM_ZERO) {
+			mtx_unlock(zram_stripe(slot));
+			bzero(dst, PAGE_SIZE);
+			return (0);
+		}
+		if ((entry & ZRAM_RAW) != 0) {
+			bcopy((void *)(entry & ~ZRAM_TAGS), dst, PAGE_SIZE);
+			mtx_unlock(zram_stripe(slot));
+			return (0);
+		}
+		mtx_unlock(zram_stripe(slot));
+
+		/*
+		 * The stripe lock must not be held while waiting for a
+		 * context, so it is taken again once the context is ours; if
+		 * the slot changed kind meanwhile, look again.
+		 */
+		c = zram_ctx_get();
+		mtx_lock(zram_stripe(slot));
+		entry = zr.table[slot];
+		if (entry != 0 && entry != ZRAM_ZERO &&
+		    (entry & ZRAM_RAW) == 0) {
+			break;
+		}
+		mtx_unlock(zram_stripe(slot));
+		zram_ctx_put(c);
 	}
+	hdr = (struct zram_hdr *)(entry & ~ZRAM_TAGS);
+	bcopy(hdr, c->buf, hdr->clen + ZRAM_HDR);
 	mtx_unlock(zram_stripe(slot));
+
+	hdr = (struct zram_hdr *)c->buf;
+	if (hdr->algo == ZRAM_LZ4) {
+		n = (size_t)LZ4_decompress_safe(c->buf + ZRAM_HDR, dst,
+		    hdr->clen, PAGE_SIZE);
+	} else {
+		n = ZSTD_decompressDCtx(c->zdctx, dst, PAGE_SIZE,
+		    c->buf + ZRAM_HDR, hdr->clen);
+		if (ZSTD_isError(n)) {
+			n = 0;
+		}
+	}
+	zram_ctx_put(c);
+	if (n != PAGE_SIZE) {
+		printf("zram: corrupt page in slot %ju\n", (uintmax_t)slot);
+		return (EIO);
+	}
+	return (0);
 }
 
 #ifndef ZRAM_NO_SWAPON_EXPORT
@@ -236,7 +557,7 @@ zram_free_range(void *arg __unused, __daddr_t first, __daddr_t npages)
 		if ((uint64_t)i >= zr.nslots) {
 			break;
 		}
-		zram_release_item(zram_swap_slot(i, NULL));
+		zram_release_entry(zram_swap_slot(i, 0));
 	}
 }
 #endif
@@ -276,7 +597,10 @@ zram_start(struct bio *bp)
 
 	/*
 	 * The pager hands us clusters of up to 32 pages; the table works in
-	 * single pages.
+	 * single pages. Compression runs right here in the caller's thread
+	 * (the provider takes direct sends): a worker thread would add a
+	 * context switch per cluster and one more thing that must make
+	 * progress while memory is short.
 	 */
 	slot = bp->bio_offset / PAGE_SIZE;
 	n = bp->bio_length / PAGE_SIZE;
@@ -284,14 +608,15 @@ zram_start(struct bio *bp)
 	for (i = 0; i < n && error == 0; i++) {
 		switch (bp->bio_cmd) {
 		case BIO_READ:
-			zram_read_page(slot + i, bp->bio_data + i * PAGE_SIZE);
+			error = zram_read_page(slot + i,
+			    bp->bio_data + i * PAGE_SIZE);
 			break;
 		case BIO_WRITE:
 			error = zram_write_page(slot + i,
 			    bp->bio_data + i * PAGE_SIZE);
 			break;
 		case BIO_DELETE:
-			zram_release_item(zram_swap_slot(slot + i, NULL));
+			zram_release_entry(zram_swap_slot(slot + i, 0));
 			break;
 		}
 	}
@@ -324,10 +649,39 @@ zram_wanted(void)
 	return (zram_ram_bytes() <= (uint64_t)zram_auto_max_mb << 20);
 }
 
+static void
+zram_ctx_destroy(struct zram_ctx *c)
+{
+	free(c->lz4, M_ZRAM);
+	free(c->zcmem, M_ZRAM);
+	free(c->zdmem, M_ZRAM);
+	free(c->buf, M_ZRAM);
+	mtx_destroy(&c->mtx);
+}
+
+static int
+zram_ctx_init(struct zram_ctx *c, size_t zcsize, size_t zdsize)
+{
+	mtx_init(&c->mtx, "zram ctx", NULL, MTX_DEF);
+	/* M_WAITOK is fine here: this runs at load, not in the I/O path. */
+	c->lz4 = malloc(sizeof(LZ4_stream_t), M_ZRAM, M_WAITOK | M_ZERO);
+	c->zcmem = malloc(zcsize, M_ZRAM, M_WAITOK | M_ZERO);
+	c->zdmem = malloc(zdsize, M_ZRAM, M_WAITOK | M_ZERO);
+	c->buf = malloc(ZRAM_HDR + ZRAM_MAX_CLEN, M_ZRAM, M_WAITOK | M_ZERO);
+	c->zcctx = ZSTD_initStaticCCtx(c->zcmem, zcsize);
+	c->zdctx = ZSTD_initStaticDCtx(c->zdmem, zdsize);
+	if (c->zcctx == NULL || c->zdctx == NULL) {
+		zram_ctx_destroy(c);
+		return (ENOMEM);
+	}
+	return (0);
+}
+
 static int
 zram_create(void)
 {
 	uint64_t ram, limit;
+	size_t zcsize, zdsize;
 	u_int i;
 
 	ram = zram_ram_bytes();
@@ -349,18 +703,61 @@ zram_create(void)
 	}
 	zr.nslots = zr.size / PAGE_SIZE;
 
+	/* The tunable may hold a name we do not know. */
+	zram_algo = zram_parse_algo(zram_algorithm);
+	if (zram_algo == 0) {
+		printf("zram: unknown algorithm \"%s\", using lz4\n",
+		    zram_algorithm);
+		strlcpy(zram_algorithm, "lz4", sizeof(zram_algorithm));
+		zram_algo = ZRAM_LZ4;
+	}
+
 	for (i = 0; i < ZRAM_NSTRIPES; i++) {
 		mtx_init(&zr.stripe[i], "zram stripe", NULL, MTX_DEF);
 	}
-	zr.table = malloc(zr.nslots * sizeof(void *), M_ZRAM,
+	zr.table = malloc(zr.nslots * sizeof(zr.table[0]), M_ZRAM,
 	    M_WAITOK | M_ZERO);
+
+	/*
+	 * The zstd workspace is sized for 4 KB inputs (small windows and
+	 * tables) instead of the megabytes the generic estimate assumes; the
+	 * same cParams are what ZSTD_compressCCtx derives for a 4 KB source.
+	 * Some slack covers the alignment of the workspace start.
+	 */
+	zcsize = ZSTD_estimateCCtxSize_usingCParams(
+	    ZSTD_getCParams(ZRAM_ZSTD_LEVEL, PAGE_SIZE, 0)) + 256;
+	zdsize = ZSTD_estimateDCtxSize() + 256;
+	zr.nctx = mp_ncpus;
+	zr.ctx = malloc(zr.nctx * sizeof(zr.ctx[0]), M_ZRAM,
+	    M_WAITOK | M_ZERO);
+	for (i = 0; i < zr.nctx; i++) {
+		if (zram_ctx_init(&zr.ctx[i], zcsize, zdsize) != 0) {
+			printf("zram: cannot set up zstd\n");
+			while (i-- > 0) {
+				zram_ctx_destroy(&zr.ctx[i]);
+			}
+			free(zr.ctx, M_ZRAM);
+			zr.ctx = NULL;
+			free(zr.table, M_ZRAM);
+			zr.table = NULL;
+			for (i = 0; i < ZRAM_NSTRIPES; i++) {
+				mtx_destroy(&zr.stripe[i]);
+			}
+			return (ENOMEM);
+		}
+	}
+
 	/*
 	 * No per-CPU buckets: the cap is then exact, and items do not hide in
-	 * caches of idle CPUs while the system is short of memory.
+	 * caches of idle CPUs while the system is short of memory. The cap
+	 * itself is enforced by zram_item_alloc() over all classes.
 	 */
-	zr.zone = uma_zcreate("zram", PAGE_SIZE, NULL, NULL, NULL, NULL,
-	    PAGE_SIZE - 1, UMA_ZONE_NOBUCKET);
-	uma_zone_set_max(zr.zone, zr.mem_limit / PAGE_SIZE);
+	for (i = 0; i <= ZRAM_NCLASS; i++) {
+		snprintf(zr.zname[i], sizeof(zr.zname[i]), "zram%zu",
+		    zram_class_size(i));
+		zr.zone[i] = uma_zcreate(zr.zname[i], zram_class_size(i), NULL,
+		    NULL, NULL, NULL, sizeof(uint64_t) - 1, UMA_ZONE_NOBUCKET);
+	}
 
 	g_topology_lock();
 	zr.gp = g_new_geomf(&g_zram_class, "%s", ZRAM_NAME);
@@ -383,14 +780,22 @@ zram_destroy_storage(void)
 	u_int s;
 
 	for (i = 0; i < zr.nslots; i++) {
-		zram_release_item(zr.table[i]);
+		zram_release_entry(zr.table[i]);
 	}
-	uma_zdestroy(zr.zone);
+	for (s = 0; s <= ZRAM_NCLASS; s++) {
+		uma_zdestroy(zr.zone[s]);
+		zr.zone[s] = NULL;
+	}
+	for (s = 0; s < zr.nctx; s++) {
+		zram_ctx_destroy(&zr.ctx[s]);
+	}
+	free(zr.ctx, M_ZRAM);
 	free(zr.table, M_ZRAM);
 	for (s = 0; s < ZRAM_NSTRIPES; s++) {
 		mtx_destroy(&zr.stripe[s]);
 	}
-	zr.zone = NULL;
+	zr.ctx = NULL;
+	zr.nctx = 0;
 	zr.table = NULL;
 	zr.nslots = 0;
 }
@@ -509,4 +914,4 @@ static moduledata_t zram_mod = {
 	NULL
 };
 DECLARE_MODULE(zram, zram_mod, SI_SUB_DRIVERS, SI_ORDER_SECOND);
-MODULE_VERSION(zram, 1);
+MODULE_VERSION(zram, 2);

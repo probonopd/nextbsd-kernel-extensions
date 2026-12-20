@@ -3,9 +3,8 @@
 `Zram.kext`: compressed RAM swap for NextBSD, as a GEOM class providing
 `/dev/zram0` that the kext enables as swap itself.
 
-Status: skeleton. Pages are stored uncompressed; the compressor (lz4, zstd)
-comes next, so today this gains nothing on a loaded machine. Do not use it
-for real memory pressure yet.
+Status: compression works (lz4 by default, zstd level 1 selectable); the
+behavior under heavy memory pressure is not hardened yet (see Open items).
 
 ## Needs
 
@@ -32,10 +31,27 @@ Set before loading (kenv, `loader.conf`, or `cmdline.txt` on the Pi as
 | `size_pct` | 50 | device size, percent of RAM |
 | `mem_limit_pct` | 25 | cap on memory for stored data, percent of RAM |
 | `size_mb`, `mem_limit_mb` | 0 | absolute sizes in MB, override the percentages |
-| `algorithm` | lz4 | `lz4` or `zstd`; ignored until compression lands |
+| `algorithm` | lz4 | `lz4` or `zstd`; changeable at run time, affects new writes only (each stored page remembers its algorithm) |
 
-Statistics: `stored_pages`, `zero_pages`, `mem_used`, `rejected_writes`,
-`device_size`, `mem_limit`.
+Statistics: `stored_pages` (compressed or raw), `zero_pages`, `raw_pages`,
+`lz4_pages`, `zstd_pages`, `compressed_bytes` (what stored pages occupy,
+raw pages count 4096), `orig_data_bytes` (`stored_pages` * 4096; the ratio is
+`orig_data_bytes / compressed_bytes`), `mem_used` (bytes of the size classes
+really taken plus the page table), `rejected_writes`, `device_size`,
+`mem_limit`.
+
+## How it stores
+
+Zero pages cost nothing. A page that compresses to at most 3068 bytes goes
+into a UMA zone for its 128 byte size class (4 byte header with length and
+algorithm); anything else is stored raw in a 4096 byte class. The cap counts
+the class sizes. Compressor scratch memory (lz4 state, zstd contexts, a
+buffer) is allocated once per CPU at load and guarded by a mutex; nothing is
+allocated in the I/O path. lz4 is vendored (`lz4.c`, v1.10.0, BSD-2-Clause);
+zstd comes from the kernel (`zram_zstd.h` declares the entry points used).
+
+Open items for pressure hardening: UMA slab waste is not in `mem_used`;
+freed swap slots stay stored until overwritten on kernels without patch 0136.
 
 A write that would exceed the cap fails with ENOMEM and the swap pager keeps
 the page. Unloading swaps the device off first and refuses (EBUSY/ENOMEM) if
