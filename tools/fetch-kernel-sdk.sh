@@ -28,8 +28,11 @@ set -eu
 T=${1:?usage: fetch-kernel-sdk.sh <target> [dest]}
 DEST=${2:-/opt/kernel-sdk}
 
+# Fork only (probonopd): this fork carries kernel changes nextbsd has not
+# merged yet (0136 for Zram.kext), so its kexts build against the fork's
+# kernel SDK. Never send this change upstream.
 tmp=$(mktemp -d)
-gh release download "${BUILD_RELEASE:-continuous}" -R nextbsd/nextbsd-kernel \
+gh release download "${BUILD_RELEASE:-continuous}" -R "${KERNEL_SDK_REPO:-probonopd/nextbsd-kernel}" \
 	--pattern "kernel-sdk-$T.tar.gz" --dir "$tmp" --clobber
 mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST"
@@ -74,7 +77,7 @@ echo "$KID" > /tmp/kernel-build-id/KERNEL-BUILD-ID
 echo "$KABI" > /tmp/kernel-build-id/KERNEL-ABI-VERSION
 echo "$KVER" > /tmp/kernel-build-id/KERNEL-VERSION
 
-echo "==> kernel SDK from nextbsd/nextbsd-kernel@$K ($T): version $KVER, ABI $KABI, KERNEL-BUILD-ID $KID"
+echo "==> kernel SDK from ${KERNEL_SDK_REPO:-probonopd/nextbsd-kernel}@$K ($T): version $KVER, ABI $KABI, KERNEL-BUILD-ID $KID"
 sed 's/^/    /' "$DEST/SDK-INFO"
 if [ -n "${GITHUB_ENV:-}" ]; then
 	echo "KERNEL_SDK=$DEST" >> "$GITHUB_ENV"
