@@ -21,7 +21,8 @@
 #                       personality the kernel matches (E21 D12), or the build
 #                       fails; "none" for libraries and request-loaded kexts
 #   KEXT_PERSONALITIES  optional: "<generator in tools/> <path in the source
-#                       tree>", a hand-written generator used instead of the
+#                       tree>" (in the kext's own directory for a "local"
+#                       kext), a hand-written generator used instead of the
 #                       module's own PNP metadata
 #   KEXT_FIRMWARE_PINNED optional: firmware from somewhere other than
 #                       linux-firmware, one "<name>|<url>|<sha256>" entry per
@@ -160,8 +161,11 @@ inputs)
 		fi
 		if [ -n "$KEXT_PERSONALITIES" ]; then
 			set -- $KEXT_PERSONALITIES
-			[ -e "$src/$2" ] || die "$KEXT_NAME: $2 not in the source tree"
-			sh "$HERE/$1" "$src/$2" "$KEXT_ID" "$KEXT_NAME" > "$out/$KEXT_NAME/$KEXT_NAME.iokitpersonalities"
+			# A kext built from its own Makefile names a file of its own.
+			base=$src
+			[ "$KEXT_MODULE" != local ] || base=$d
+			[ -e "$base/$2" ] || die "$KEXT_NAME: $2 not in $base"
+			sh "$HERE/$1" "$base/$2" "$KEXT_ID" "$KEXT_NAME" > "$out/$KEXT_NAME/$KEXT_NAME.iokitpersonalities"
 		fi
 		)
 	done

@@ -69,6 +69,11 @@ directories are what gets edited. To add a kext, add a directory (or flip its ro
   `IOHIDUserDevice`. `bluetoothd` makes each Bluetooth keyboard, mouse and trackpad one, and
   hidbus's drivers attach as they do for USB. `IOHIDUserDevice/src/hidresource.h` is the
   interface userland includes (libIOKit keeps a copy, nextbsd-userland#521).
+- **`Zram` is NextBSD's own code** (`Zram/src/`, see `Zram/README.md`): compressed RAM swap, a
+  GEOM class providing `/dev/zram0` that the kext enables as swap itself, lz4 by default. It has
+  no hardware, so its personality names IOResources (`tools/gen-resources-personality.sh`) and
+  kextd has it loaded at boot. Needs nextbsd/nextbsd-kernel#485 (swapon_path) and #486
+  (IOResources matching), and kextd from nextbsd/nextbsd-userland#781.
 - **Every kext has something that loads it** (E21 kext loaders review, 2026-10-28). The kernel
   doesn't load modules by name, so a kext ships only if IOKit matching, another kext's
   `OSBundleLibraries`, or a planned userland loader brings it in: AutoFS through automount, the
