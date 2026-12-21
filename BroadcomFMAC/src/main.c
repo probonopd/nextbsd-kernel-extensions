@@ -111,7 +111,6 @@ static const struct brcmf_dev_id brcmf_sdio_devid_table[] = {
 	{ 0, 0, NULL }
 };
 
-#define BRCMF_CLM_FW_NAME    "brcmfmac43455-sdio.clm_blob"
 #define BRCMF_CLM_MAX_CHUNK  1400
 
 /* CLM download header (matches Linux brcmf_dload_data_le) */
@@ -139,7 +138,7 @@ brcmf_sdio_load_clm(struct brcmf_softc *sc)
 	uint32_t status;
 	int error;
 
-	fw = firmware_get(BRCMF_CLM_FW_NAME);
+	fw = brcmf_sdio_get_firmware(sc, "clm_blob");
 	if (fw == NULL) {
 		device_printf(sc->dev,
 		    "no CLM blob available, channels may be limited\n");

@@ -189,6 +189,16 @@ struct brcmf_softc {
 	struct sdio_func *sdio_func1;	/* F1: backplane access */
 	struct sdio_func *sdio_func2;	/* F2: data transfer */
 	uint32_t sdio_window;		/* current backplane window */
+	/*
+	 * Attach runs inside kextd's kldload, so one wedged chip must not
+	 * keep it busy for minutes: the first failed backplane access while
+	 * attaching latches sdio_dead, and every later access returns at once.
+	 */
+	int sdio_attaching;
+	int sdio_dead;
+	const char *fw_base;		/* firmware file name, no extension */
+	char board_name[64];		/* DT root compatible, e.g.
+					 * raspberrypi,model-zero-2-w */
 	uint8_t sdpcm_tx_seq;		/* SDPCM TX sequence number */
 	uint8_t sdpcm_rx_seq;		/* SDPCM last received seq */
 	uint8_t sdpcm_max_seq;		/* firmware TX credit limit */
@@ -433,6 +443,9 @@ void *brcmf_nvram_parse(const void *data, size_t size, uint32_t *lenp);
 /* sdio.c - SDIO bus layer */
 int brcmf_sdio_attach(struct brcmf_softc *sc);
 void brcmf_sdio_detach(struct brcmf_softc *sc);
+struct firmware;
+const struct firmware *brcmf_sdio_get_firmware(struct brcmf_softc *sc,
+    const char *ext);
 void brcmf_sdio_set_window(struct brcmf_softc *sc, uint32_t addr);
 uint32_t brcmf_sdio_bp_read32(struct brcmf_softc *sc, uint32_t addr);
 void brcmf_sdio_bp_write32(struct brcmf_softc *sc, uint32_t addr,

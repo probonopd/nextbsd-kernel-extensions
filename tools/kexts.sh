@@ -30,6 +30,9 @@
 #                       match <sha256>, or the build fails. <name> is where it
 #                       lands under Contents/Resources/firmware and may carry a
 #                       subdirectory (brcm/BCM4345C0.hcd)
+#   KEXT_FIRMWARE_LOCAL optional: files kept in the kext's own directory (a
+#                       licence text no upstream ships), space-separated,
+#                       copied flat into Contents/Resources/firmware
 #   KEXT_REQUIRED       optional: OSBundleRequired, for a kext that must be
 #                       loaded before root is mounted (Root, Local-Root, ...).
 #                       Empty for every kext today; a ZFS-root kext would set
@@ -89,7 +92,7 @@ sha256() {
 load() {
 	KEXT_NAME= KEXT_ID= KEXT_ARCHES= KEXT_MODULE= KEXT_KO= KEXT_CATEGORY=
 	KEXT_MATCH=none KEXT_PERSONALITIES= KEXT_FIRMWARE= KEXT_REQUIRED=
-	KEXT_FIRMWARE_PINNED=
+	KEXT_FIRMWARE_PINNED= KEXT_FIRMWARE_LOCAL=
 	. "$1/kext.env"
 	for _v in KEXT_NAME KEXT_ID KEXT_ARCHES KEXT_MODULE KEXT_KO; do
 		eval "_x=\${$_v}"
@@ -263,7 +266,15 @@ wrap)
 				    die "$KEXT_NAME: $name is $got, expected $sum ($url)"
 			done
 		fi
-		if [ -n "$KEXT_FIRMWARE$KEXT_FIRMWARE_PINNED" ]; then
+		if [ -n "$KEXT_FIRMWARE_LOCAL" ]; then
+			fw="$lf/fw-$KEXT_NAME"
+			mkdir -p "$fw"
+			for e in $KEXT_FIRMWARE_LOCAL; do
+				[ -f "$d/$e" ] || die "$KEXT_NAME: $d/$e is not a file"
+				cp "$d/$e" "$fw/"
+			done
+		fi
+		if [ -n "$KEXT_FIRMWARE$KEXT_FIRMWARE_PINNED$KEXT_FIRMWARE_LOCAL" ]; then
 			echo "$KEXT_NAME: firmware $(du -sk "$fw" | cut -f1) KB" >&2
 			set -- "$@" -f "$fw"
 		fi

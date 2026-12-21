@@ -8,6 +8,8 @@
 
 /* SDIO bus layer: backplane access, clock, core enumeration, firmware download */
 
+#include "opt_platform.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
@@ -17,6 +19,9 @@
 
 #include <dev/sdio/sdiob.h>
 #include <dev/sdio/sdio_subr.h>
+#ifdef FDT
+#include <dev/ofw/openfirm.h>
+#endif
 
 #include "sdio_if.h"
 
@@ -30,6 +35,7 @@
 #define SBSDIO_FUNC1_SBADDRMID	0x1000B
 #define SBSDIO_FUNC1_SBADDRHIGH	0x1000C
 #define SBSDIO_FUNC1_CHIPCLKCSR	0x1000E
+#define SBSDIO_FUNC1_SDIOPULLUP	0x1000F
 
 /* CHIPCLKCSR bits */
 #define SBSDIO_FORCE_ALP		0x01
@@ -53,9 +59,43 @@
 #define SDIO_CCCR_IORx		0x02
 #define SDIO_CCCR_IOEx		0x04
 
-/* Firmware names */
-#define BRCMF_SDIO_FW_NAME	"brcmfmac43455-sdio.bin"
-#define BRCMF_SDIO_NVRAM_NAME	"brcmfmac43455-sdio.txt"
+/*
+ * Firmware file names, without extension. The BCM43455 (Pi 4, Pi 5, ARM CR4)
+ * and the BCM43430 (Pi 3, Pi Zero 2 W, ARM CM3) need different images.
+ */
+#define BRCMF_SDIO_FW_BASE_43455	"brcmfmac43455-sdio"
+#define BRCMF_SDIO_FW_BASE_43430	"brcmfmac43430-sdio"
+
+/* Chip id and revision of the Pi 3 / Zero 2 W WLAN chip, from the chip id
+ * register. Linux names the firmware of this revision brcmfmac43430-sdio. */
+#define BRCMF_CHIP_43430	0xA9A6
+#define BRCMF_CHIP_43430_REV	1
+
+/* BCMA core ids of the ARM cores */
+#define BCMA_CORE_ARM_CM3	0x82A
+#define BCMA_CORE_ARM_CR4	0x83E
+
+/* D11 core IOCTL bits that Linux sets while resetting it for a CM3 chip */
+#define D11_BCMA_IOCTL_PHYRESET		0x0008
+#define D11_BCMA_IOCTL_PHYCLOCKEN	0x0004
+
+/* SOCRAM core registers (struct sbsocramregs in Linux) */
+#define SOCRAM_COREINFO		0x00
+#define SOCRAM_BANKIDX		0x10
+#define SOCRAM_BANKINFO		0x40
+#define SOCRAM_BANKPDA		0x44
+#define SRCI_LSS_MASK		0x00F00000
+#define SRCI_LSS_SHIFT		20
+#define SRCI_SRNB_MASK		0xF0
+#define SRCI_SRNB_MASK_EXT	0x100
+#define SRCI_SRNB_SHIFT		4
+#define SRCI_SRBSZ_MASK		0xF
+#define SR_BSZ_BASE		14
+#define SOCRAM_BANKINFO_SZMASK		0x0000007F
+#define SOCRAM_BANKINFO_SZBASE		8192
+
+/* F2 watermark of the BCM43430 (Linux DEFAULT_F2_WATERMARK, words) */
+#define BRCMF_DEFAULT_F2_WATERMARK	0x08
 
 /* Firmware ready timeout */
 #define BRCMF_SDIO_F2_READY_TIMEOUT_MS	5000
@@ -95,6 +135,26 @@
 
 
 /*
+ * A failed backplane access while attaching means the chip does not answer
+ * (wrong core state, no power, bad bus timing). Every access then costs a
+ * full command timeout with retries, and the core reset loops make a few
+ * hundred of them: kextd, which is inside kldload waiting for this attach,
+ * would be stuck for minutes and could load no other kext meanwhile. Give up
+ * on the first failure and let every later access return at once.
+ */
+static void
+brcmf_sdio_access_failed(struct brcmf_softc *sc, const char *what,
+    uint32_t addr, int err)
+{
+	if (err == 0 || !sc->sdio_attaching || sc->sdio_dead) {
+		return;
+	}
+	sc->sdio_dead = 1;
+	device_printf(sc->dev, "SDIO %s of backplane address 0x%08x failed "
+	    "(error %d), giving up on this chip\n", what, addr, err);
+}
+
+/*
  * Set backplane address window.
  */
 void
@@ -102,17 +162,25 @@ brcmf_sdio_set_window(struct brcmf_softc *sc, uint32_t addr)
 {
 	uint32_t window = addr & ~SBSDIO_SB_OFT_ADDR_MASK;
 	struct sdio_func *f1 = sc->sdio_func1;
-	int err;
+	int err, err2;
 
-	if (window == sc->sdio_window)
+	if (window == sc->sdio_window || sc->sdio_dead)
 		return;
 
+	err = 0;
 	sdio_write_1(f1, SBSDIO_FUNC1_SBADDRLOW,
-	    (window >> 8) & 0x80, &err);
+	    (window >> 8) & 0x80, &err2);
+	err |= err2;
 	sdio_write_1(f1, SBSDIO_FUNC1_SBADDRMID,
-	    (window >> 16) & 0xFF, &err);
+	    (window >> 16) & 0xFF, &err2);
+	err |= err2;
 	sdio_write_1(f1, SBSDIO_FUNC1_SBADDRHIGH,
-	    (window >> 24) & 0xFF, &err);
+	    (window >> 24) & 0xFF, &err2);
+	err |= err2;
+	if (err != 0) {
+		brcmf_sdio_access_failed(sc, "window write", addr, err);
+		return;
+	}
 
 	sc->sdio_window = window;
 }
@@ -123,12 +191,20 @@ brcmf_sdio_set_window(struct brcmf_softc *sc, uint32_t addr)
 uint32_t
 brcmf_sdio_bp_read32(struct brcmf_softc *sc, uint32_t addr)
 {
-	uint32_t offset;
+	uint32_t offset, val;
 	int err;
 
 	brcmf_sdio_set_window(sc, addr);
+	if (sc->sdio_dead) {
+		return (0xFFFFFFFF);
+	}
 	offset = (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG;
-	return sdio_read_4(sc->sdio_func1, offset, &err);
+	val = sdio_read_4(sc->sdio_func1, offset, &err);
+	if (err != 0) {
+		brcmf_sdio_access_failed(sc, "read", addr, err);
+		return (0xFFFFFFFF);
+	}
+	return (val);
 }
 
 /*
@@ -141,8 +217,12 @@ brcmf_sdio_bp_write32(struct brcmf_softc *sc, uint32_t addr, uint32_t val)
 	int err;
 
 	brcmf_sdio_set_window(sc, addr);
+	if (sc->sdio_dead) {
+		return;
+	}
 	offset = (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG;
 	sdio_write_4(sc->sdio_func1, offset, val, &err);
+	brcmf_sdio_access_failed(sc, "write", addr, err);
 }
 
 /*
@@ -164,6 +244,9 @@ brcmf_sdio_clk_enable(struct brcmf_softc *sc, int alp_only)
 	uint8_t clkval, req, avail;
 	int err, i;
 
+	if (sc->sdio_dead) {
+		return (EIO);
+	}
 	if (alp_only) {
 		req = SBSDIO_ALP_AVAIL_REQ;
 		avail = SBSDIO_ALP_AVAIL;
@@ -216,6 +299,9 @@ brcmf_sdio_bp_write_block(struct brcmf_softc *sc, uint32_t addr,
 
 	while (len > 0) {
 		brcmf_sdio_set_window(sc, addr);
+		if (sc->sdio_dead) {
+			return (EIO);
+		}
 		offset = (addr & SBSDIO_SB_OFT_ADDR_MASK) |
 		    SBSDIO_SB_ACCESS_2_4B_FLAG;
 
@@ -232,8 +318,11 @@ brcmf_sdio_bp_write_block(struct brcmf_softc *sc, uint32_t addr,
 			    device_get_parent(sc->sdio_func1->dev),
 			    sc->sdio_func1->fn, offset, xfer,
 			    __DECONST(uint8_t *, src), true);
-			if (error != 0)
+			if (error != 0) {
+				brcmf_sdio_access_failed(sc, "block write",
+				    addr, error);
 				return (error);
+			}
 			src += xfer;
 			offset += xfer;
 			addr += xfer;
@@ -325,6 +414,43 @@ brcmf_sdio_core_reset(struct brcmf_softc *sc, struct brcmf_coreinfo *core,
 }
 
 /*
+ * A core is usable when its clock runs, FGC is off and it is out of reset
+ * (Linux brcmf_chip_ai_iscoreup).
+ */
+static int
+brcmf_sdio_core_is_up(struct brcmf_softc *sc, struct brcmf_coreinfo *core)
+{
+	uint32_t ioctl, rst;
+
+	ioctl = brcmf_sdio_bp_read32(sc, core->wrapbase + BCMA_IOCTL);
+	rst = brcmf_sdio_bp_read32(sc, core->wrapbase + BCMA_RESET_CTL);
+	return ((ioctl & (BCMA_IOCTL_CLK | BCMA_IOCTL_FGC)) ==
+	    BCMA_IOCTL_CLK && (rst & BCMA_RESET_CTL_RESET) == 0);
+}
+
+/*
+ * Put an ARM CM3 chip (BCM43430) into the state firmware can be written in
+ * (Linux brcmf_chip_cm3_set_passive): CPU in reset, the radio core held in
+ * reset with its clock on, the RAM core clocked and out of reset. A RAM core
+ * that is still in reset does not answer on the backplane at all.
+ */
+static void
+brcmf_sdio_cm3_set_passive(struct brcmf_softc *sc)
+{
+	brcmf_sdio_core_disable(sc, &sc->armcore, 0, 0);
+	if (sc->d11core.id != 0 && sc->d11core.wrapbase != 0) {
+		brcmf_sdio_core_reset(sc, &sc->d11core,
+		    D11_BCMA_IOCTL_PHYRESET | D11_BCMA_IOCTL_PHYCLOCKEN,
+		    D11_BCMA_IOCTL_PHYCLOCKEN, D11_BCMA_IOCTL_PHYCLOCKEN);
+	}
+	brcmf_sdio_core_reset(sc, &sc->ramcore, 0, 0, 0);
+
+	/* The firmware wants RAM bank 3 mapped as plain RAM, not remapped */
+	brcmf_sdio_bp_write32(sc, sc->ramcore.base + SOCRAM_BANKIDX, 3);
+	brcmf_sdio_bp_write32(sc, sc->ramcore.base + SOCRAM_BANKPDA, 0);
+}
+
+/*
  * Enumerate chip cores via EROM and identify the chip.
  */
 static int
@@ -337,16 +463,21 @@ brcmf_sdio_chip_identify(struct brcmf_softc *sc)
 	sc->chiprev = (regdata >> 16) & 0xF;
 
 	device_printf(sc->dev, "chip=%04x rev=%u\n", sc->chip, sc->chiprev);
+	if (sc->sdio_dead) {
+		return (EIO);
+	}
 
 	erombase = brcmf_sdio_bp_read32(sc, SI_ENUM_BASE + CC_EROMBASE);
 
 	sc->armcore = brcmf_find_core(erombase, brcmf_sdio_erom_read, sc,
-	    0x83E /* BCMA_CORE_ARM_CR4 */);
+	    BCMA_CORE_ARM_CR4);
 	if (sc->armcore.id == 0) {
-		/* Try ARM CM3 for older chips */
+		/* ARM CM3: the BCM43430 of the Pi 3 and Pi Zero 2 W */
 		sc->armcore = brcmf_find_core(erombase,
-		    brcmf_sdio_erom_read, sc,
-		    0x82A /* BCMA_CORE_ARM_CM3 */);
+		    brcmf_sdio_erom_read, sc, BCMA_CORE_ARM_CM3);
+	}
+	if (sc->sdio_dead) {
+		return (EIO);
 	}
 	if (sc->armcore.id == 0) {
 		device_printf(sc->dev, "ARM core not found\n");
@@ -363,6 +494,52 @@ brcmf_sdio_chip_identify(struct brcmf_softc *sc)
 	    BCMA_CORE_SDIO_DEV);
 	if (sc->sdiocore.id == 0)
 		device_printf(sc->dev, "SDIO device core not found\n");
+	if (sc->sdio_dead) {
+		return (EIO);
+	}
+
+	if (sc->armcore.id == BCMA_CORE_ARM_CM3) {
+		uint8_t clkset;
+		int err;
+
+		/*
+		 * Only the BCM43430 is known to work with the CM3 code below;
+		 * refuse any other chip instead of poking at its cores.
+		 */
+		if (sc->chip != BRCMF_CHIP_43430 ||
+		    sc->chiprev != BRCMF_CHIP_43430_REV) {
+			device_printf(sc->dev, "unsupported chip %04x rev %u "
+			    "with an ARM CM3 core\n", sc->chip, sc->chiprev);
+			/* Its cores are unknown: detach must not touch them */
+			sc->sdio_dead = 1;
+			return (ENODEV);
+		}
+		if (sc->ramcore.id == 0 || sc->ramcore.wrapbase == 0 ||
+		    sc->armcore.wrapbase == 0) {
+			device_printf(sc->dev,
+			    "RAM core not provided with ARM CM3 core\n");
+			sc->sdio_dead = 1;
+			return (ENODEV);
+		}
+		sc->fw_base = BRCMF_SDIO_FW_BASE_43430;
+
+		/*
+		 * Linux (brcmf_sdio_buscoreprep) settles on a forced ALP clock
+		 * and turns off the extra SDIO pull-ups once ALP is available;
+		 * the BCM43430 needs that before its cores are touched.
+		 */
+		clkset = SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_FORCE_ALP;
+		sdio_write_1(sc->sdio_func1, SBSDIO_FUNC1_CHIPCLKCSR, clkset,
+		    &err);
+		DELAY(65);
+		sdio_write_1(sc->sdio_func1, SBSDIO_FUNC1_SDIOPULLUP, 0, &err);
+		brcmf_sdio_cm3_set_passive(sc);
+		if (sc->sdio_dead) {
+			return (EIO);
+		}
+	} else {
+		sc->fw_base = BRCMF_SDIO_FW_BASE_43455;
+	}
 
 	return (0);
 }
@@ -376,7 +553,7 @@ brcmf_sdio_get_raminfo(struct brcmf_softc *sc)
 	uint32_t nbanks, bankinfo, banksize, i;
 	uint32_t corecap;
 
-	if (sc->armcore.id == 0x83E) {
+	if (sc->armcore.id == BCMA_CORE_ARM_CR4) {
 		/*
 		 * ARM CR4: ensure core is out of reset before reading.
 		 * After kldunload, the core may be in undefined state.
@@ -403,19 +580,52 @@ brcmf_sdio_get_raminfo(struct brcmf_softc *sc)
 
 		sc->ram_base = 0x198000;
 	} else if (sc->ramcore.id != 0) {
-		/* SOCRAM: read from memory core */
+		/* SOCRAM (Linux brcmf_chip_socram_ramsize) */
+		if (sc->ramcore.rev < 4) {
+			device_printf(sc->dev, "RAM core revision %u is not "
+			    "supported\n", sc->ramcore.rev);
+			return (ENODEV);
+		}
+		/* A RAM core in reset does not answer */
+		if (!brcmf_sdio_core_is_up(sc, &sc->ramcore)) {
+			brcmf_sdio_core_reset(sc, &sc->ramcore, 0, 0, 0);
+		}
 		corecap = brcmf_sdio_bp_read32(sc,
-		    sc->ramcore.base + 0x04);
-		nbanks = (corecap >> 4) & 0xF;
+		    sc->ramcore.base + SOCRAM_COREINFO);
+		nbanks = (corecap & SRCI_SRNB_MASK) >> SRCI_SRNB_SHIFT;
 
 		sc->ram_size = 0;
-		for (i = 0; i < nbanks; i++) {
-			brcmf_sdio_bp_write32(sc,
-			    sc->ramcore.base + 0x10, i);
-			bankinfo = brcmf_sdio_bp_read32(sc,
-			    sc->ramcore.base + 0x14);
-			banksize = 8192 * ((bankinfo & 0x3F) + 1);
-			sc->ram_size += banksize;
+		if (sc->ramcore.rev <= 7 || sc->ramcore.rev == 12) {
+			uint32_t lss;
+
+			banksize = corecap & SRCI_SRBSZ_MASK;
+			lss = (corecap & SRCI_LSS_MASK) >> SRCI_LSS_SHIFT;
+			if (lss != 0) {
+				nbanks--;
+			}
+			sc->ram_size = nbanks *
+			    (1U << (banksize + SR_BSZ_BASE));
+			if (lss != 0) {
+				sc->ram_size += 1U << ((lss - 1) + SR_BSZ_BASE);
+			}
+		} else {
+			if (sc->ramcore.rev >= 23) {
+				nbanks = (corecap & (SRCI_SRNB_MASK |
+				    SRCI_SRNB_MASK_EXT)) >> SRCI_SRNB_SHIFT;
+			}
+			for (i = 0; i < nbanks; i++) {
+				/* memory type 0 (RAM) in bits 11:8 */
+				brcmf_sdio_bp_write32(sc,
+				    sc->ramcore.base + SOCRAM_BANKIDX, i);
+				bankinfo = brcmf_sdio_bp_read32(sc,
+				    sc->ramcore.base + SOCRAM_BANKINFO);
+				banksize = SOCRAM_BANKINFO_SZBASE *
+				    ((bankinfo & SOCRAM_BANKINFO_SZMASK) + 1);
+				sc->ram_size += banksize;
+			}
+		}
+		if (sc->sdio_dead) {
+			return (EIO);
 		}
 
 		sc->ram_base = 0;
@@ -424,6 +634,10 @@ brcmf_sdio_get_raminfo(struct brcmf_softc *sc)
 		return (ENODEV);
 	}
 
+	if (sc->ram_size == 0) {
+		device_printf(sc->dev, "RAM size is zero\n");
+		return (ENODEV);
+	}
 	BRCMF_DBG(sc, "ram_base=0x%x ram_size=0x%x (%uKB)\n",
 	    sc->ram_base, sc->ram_size, sc->ram_size / 1024);
 	return (0);
@@ -445,7 +659,8 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 	}
 
 	/* Enable SOCRAM if present (needed for RAM access on some chips) */
-	if (sc->ramcore.id != 0 && sc->ramcore.wrapbase != 0)
+	if (sc->armcore.id != BCMA_CORE_ARM_CM3 &&
+	    sc->ramcore.id != 0 && sc->ramcore.wrapbase != 0)
 		brcmf_sdio_core_reset(sc, &sc->ramcore, 0, 0, 0);
 
 	/* Disable F2 before firmware download to clear stale frame state.
@@ -463,15 +678,25 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 			sdio_disable_func(sc->sdio_func2);
 	}
 
-	/* Halt ARM */
-	brcmf_sdio_core_disable(sc, &sc->armcore,
-	    BCMA_IOCTL_CPUHALT, BCMA_IOCTL_CPUHALT);
-	brcmf_sdio_core_reset(sc, &sc->armcore,
-	    BCMA_IOCTL_CPUHALT, BCMA_IOCTL_CPUHALT, BCMA_IOCTL_CPUHALT);
+	if (sc->armcore.id == BCMA_CORE_ARM_CM3) {
+		/* CPU in reset, RAM core up (also halts D11) */
+		brcmf_sdio_cm3_set_passive(sc);
+	} else {
+		/* Halt ARM */
+		brcmf_sdio_core_disable(sc, &sc->armcore,
+		    BCMA_IOCTL_CPUHALT, BCMA_IOCTL_CPUHALT);
+		brcmf_sdio_core_reset(sc, &sc->armcore,
+		    BCMA_IOCTL_CPUHALT, BCMA_IOCTL_CPUHALT,
+		    BCMA_IOCTL_CPUHALT);
 
-	/* Disable D11 core to let firmware enable it */
-	if (sc->d11core.id != 0 && sc->d11core.wrapbase != 0)
-		brcmf_sdio_core_disable(sc, &sc->d11core, 0x08 | 0x04, 0x04);
+		/* Disable D11 core to let firmware enable it */
+		if (sc->d11core.id != 0 && sc->d11core.wrapbase != 0)
+			brcmf_sdio_core_disable(sc, &sc->d11core,
+			    0x08 | 0x04, 0x04);
+	}
+	if (sc->sdio_dead) {
+		return (EIO);
+	}
 
 	/* Clear shared RAM marker at end of RAM */
 	brcmf_sdio_bp_write32(sc, sc->ram_base + sc->ram_size - 4, 0);
@@ -551,15 +776,32 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 		brcmf_sdio_bp_write32(sc,
 		    sc->sdiocore.base + SD_REG_INTSTATUS, 0xFFFFFFFF);
 
-	/* Write reset vector to address 0 */
-	{
-		uint32_t rstvec = *(const uint32_t *)fw->data;
-		brcmf_sdio_bp_write32(sc, 0, rstvec);
-	}
+	if (sc->armcore.id == BCMA_CORE_ARM_CM3) {
+		/*
+		 * The CM3 starts from the vector table the firmware image
+		 * already put at address 0; there is no reset vector to write
+		 * (Linux brcmf_chip_cm3_set_active).
+		 */
+		if (!brcmf_sdio_core_is_up(sc, &sc->ramcore)) {
+			device_printf(sc->dev,
+			    "RAM core is down after reset\n");
+			return (EIO);
+		}
+		brcmf_sdio_core_reset(sc, &sc->armcore, 0, 0, 0);
+	} else {
+		/* Write reset vector to address 0 */
+		{
+			uint32_t rstvec = *(const uint32_t *)fw->data;
+			brcmf_sdio_bp_write32(sc, 0, rstvec);
+		}
 
-	/* Release ARM */
-	brcmf_sdio_core_reset(sc, &sc->armcore,
-	    BCMA_IOCTL_CPUHALT, 0, 0);
+		/* Release ARM */
+		brcmf_sdio_core_reset(sc, &sc->armcore,
+		    BCMA_IOCTL_CPUHALT, 0, 0);
+	}
+	if (sc->sdio_dead) {
+		return (EIO);
+	}
 
 	BRCMF_DBG(sc, "ARM released, waiting for F2...\n");
 
@@ -580,6 +822,17 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 		}
 		BRCMF_DBG(sc, "HT clock: clkval=0x%02x iter=%d\n",
 		    clkval, i);
+		/*
+		 * Linux gives up here too ("HT Avail timeout"); the CM3 path
+		 * has no marker word to wait for, so a missing HT clock is the
+		 * only sign it can act on that the image did not start.
+		 */
+		if (sc->armcore.id == BCMA_CORE_ARM_CM3 &&
+		    (error != 0 || (clkval & SBSDIO_HT_AVAIL) == 0)) {
+			device_printf(sc->dev, "firmware did not start: no HT "
+			    "clock (clkval=0x%02x, error %d)\n", clkval, error);
+			return (ETIMEDOUT);
+		}
 	}
 
 	/* Tell firmware our protocol version via tosbmailboxdata */
@@ -628,8 +881,14 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 		BRCMF_DBG(sc, "sdio core intstatus=0x%08x\n", intst);
 	}
 
-	/* Wait for firmware boot via sharedram marker (F1 backplane reads). */
-	{
+	/*
+	 * Wait for firmware boot via sharedram marker (F1 backplane reads).
+	 * The BCM43430 keeps that pointer elsewhere when it saves and
+	 * restores RAM, and Linux does not look at it until the firmware
+	 * crashes: the HT clock above and the F2 ready poll below tell it
+	 * is running.
+	 */
+	if (sc->armcore.id != BCMA_CORE_ARM_CM3) {
 		uint32_t shared = 0;
 		for (i = 0; i < BRCMF_SDIO_F2_READY_TIMEOUT_MS /
 		    BRCMF_SDIO_F2_READY_POLL_MS; i++) {
@@ -725,7 +984,13 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 	}
 
 	/* F2 watermark and device control — required for F2 data flow */
-	{
+	if (sc->armcore.id == BCMA_CORE_ARM_CM3) {
+		int err;
+
+		/* Linux sets only the default watermark on this chip */
+		sdio_write_1(sc->sdio_func1, SBSDIO_WATERMARK,
+		    BRCMF_DEFAULT_F2_WATERMARK, &err);
+	} else {
 		uint8_t devctl;
 		int err;
 
@@ -796,11 +1061,87 @@ brcmf_sdio_download_fw(struct brcmf_softc *sc, const struct firmware *fw,
 static int brcmf_sdio_diag_sysctl(SYSCTL_HANDLER_ARGS);
 static int brcmf_sdio_fwcon_sysctl(SYSCTL_HANDLER_ARGS);
 
+#ifdef FDT
 /*
- * Main SDIO bus attach — called from main.c after probe.
+ * Name the board the way Linux does for firmware files: the first string of
+ * the root node's compatible, e.g. "raspberrypi,model-zero-2-w". The Pi 3 and
+ * the Zero 2 W carry the same WLAN chip and take different NVRAM files.
+ */
+static void
+brcmf_sdio_board_name(struct brcmf_softc *sc)
+{
+	char *compat;
+	phandle_t root;
+
+	sc->board_name[0] = '\0';
+	root = OF_finddevice("/");
+	if (root == -1) {
+		return;
+	}
+	if (OF_getprop_alloc(root, "compatible", (void **)&compat) <= 0) {
+		return;
+	}
+	strlcpy(sc->board_name, compat, sizeof(sc->board_name));
+	OF_prop_free(compat);
+}
+#endif
+
+/*
+ * Load "<fw_base>.<board>.<ext>" if the board has its own, else
+ * "<fw_base>.<ext>", like Linux brcmf_fw_request does.
+ */
+const struct firmware *
+brcmf_sdio_get_firmware(struct brcmf_softc *sc, const char *ext)
+{
+	const struct firmware *fw;
+	char name[128];
+
+	if (sc->board_name[0] != '\0') {
+		snprintf(name, sizeof(name), "%s.%s.%s", sc->fw_base,
+		    sc->board_name, ext);
+		/* Most boards have no file of their own: stay quiet */
+		fw = firmware_get_flags(name, FIRMWARE_GET_NOWARN);
+		if (fw != NULL) {
+			device_printf(sc->dev, "using %s\n", name);
+			return (fw);
+		}
+	}
+	snprintf(name, sizeof(name), "%s.%s", sc->fw_base, ext);
+	fw = firmware_get(name);
+	if (fw != NULL) {
+		device_printf(sc->dev, "using %s\n", name);
+	}
+	return (fw);
+}
+
+static int brcmf_sdio_attach_chip(struct brcmf_softc *sc);
+
+/*
+ * Main SDIO bus attach — called from main.c after probe. Runs with the
+ * access latch armed: see brcmf_sdio_access_failed().
  */
 int
 brcmf_sdio_attach(struct brcmf_softc *sc)
+{
+	int error;
+
+	sc->sdio_attaching = 1;
+	sc->sdio_dead = 0;
+#ifdef FDT
+	brcmf_sdio_board_name(sc);
+#endif
+	error = brcmf_sdio_attach_chip(sc);
+	if (error == 0 && sc->sdio_dead) {
+		error = EIO;
+	}
+	if (error == 0) {
+		sc->sdio_attaching = 0;
+	}
+	return (error);
+}
+
+static int
+brcmf_sdio_attach_chip(struct brcmf_softc *sc)
 {
 	struct sdio_func *f1;
 	const struct firmware *fw = NULL;
@@ -850,17 +1191,24 @@ brcmf_sdio_attach(struct brcmf_softc *sc)
 		return (error);
 
 	/* Load firmware */
-	fw = firmware_get(BRCMF_SDIO_FW_NAME);
+	fw = brcmf_sdio_get_firmware(sc, "bin");
 	if (fw == NULL) {
-		device_printf(sc->dev, "failed to load firmware %s\n",
-		    BRCMF_SDIO_FW_NAME);
+		device_printf(sc->dev, "failed to load firmware %s.bin\n",
+		    sc->fw_base);
 		return (ENOENT);
 	}
-	device_printf(sc->dev, "loaded firmware %s (%zu bytes)\n",
-	    BRCMF_SDIO_FW_NAME, fw->datasize);
+	device_printf(sc->dev, "loaded firmware %s.bin (%zu bytes)\n",
+	    sc->fw_base, fw->datasize);
 
 	/* Load NVRAM */
-	nvram_fw = firmware_get(BRCMF_SDIO_NVRAM_NAME);
+	nvram_fw = brcmf_sdio_get_firmware(sc, "txt");
+	if (nvram_fw == NULL && sc->armcore.id == BCMA_CORE_ARM_CM3) {
+		/* This chip does not come up without its board NVRAM */
+		device_printf(sc->dev, "failed to load NVRAM %s.txt\n",
+		    sc->fw_base);
+		firmware_put(fw, FIRMWARE_UNLOAD);
+		return (ENOENT);
+	}
 	if (nvram_fw != NULL) {
 		nvram = brcmf_nvram_parse(nvram_fw->data,
 		    nvram_fw->datasize, &nvram_len);
@@ -1026,6 +1374,11 @@ brcmf_sdio_chip_set_passive(struct brcmf_softc *sc)
 {
 	uint32_t val;
 
+	if (sc->armcore.id == BCMA_CORE_ARM_CM3) {
+		brcmf_sdio_cm3_set_passive(sc);
+		return;
+	}
+
 	/* Halt ARM CR4: read current IOCTL, keep only CPUHALT,
 	 * then resetcore with CPUHALT held throughout. */
 	if (sc->armcore.id != 0 && sc->armcore.wrapbase != 0) {
@@ -1049,6 +1402,10 @@ brcmf_sdio_detach(struct brcmf_softc *sc)
 
 	if (sc->sdio_func1 == NULL)
 		return;
+	if (sc->sdio_dead) {
+		/* The chip stopped answering during attach: nothing to undo */
+		return;
+	}
 
 	/* Bring backplane clocks up so we can access core wrappers */
 	err = brcmf_sdio_clk_enable(sc, 0);

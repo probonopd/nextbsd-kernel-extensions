@@ -28,6 +28,16 @@
     "any channel" marker again, and net80211 followed it as a pointer and
     panicked (`ieee80211_sync_curchan`). Seen on a Pi 500+ after a wrong
     passphrase.
+- **BCM43430 (Pi 3, Pi Zero 2 W)** `src/sdio.c` and `src/main.c` also drive
+  the ARM CM3 chip (chip id a9a6 rev 1) of the Pi 3 and Pi Zero 2 W, following
+  Linux's `chip.c`: CPU, radio and RAM cores are put into the right state before
+  the RAM is sized and written, the SOCRAM size comes from the bank registers
+  at their real offsets, and no sharedram marker is awaited. Firmware is looked
+  up as `brcmfmac43430-sdio.<board>.<ext>`, then `brcmfmac43430-sdio.<ext>`
+  (`kext.env` lists the files). Any other CM3 chip is refused. While attaching,
+  the first failed backplane access makes every later one return at once, so a
+  chip that does not answer fails the load in one command timeout instead of
+  holding up kextd for minutes.
 - **Why this and not base brcmfmac:** base brcmfmac (`sys/contrib/dev/broadcom/brcm80211`)
   is the LinuxKPI port. Its SDIO half is switched off because LinuxKPI has no
   SDIO layer (`linux/mmc/sdio_func.h` and friends do not exist in releng/15.1).
