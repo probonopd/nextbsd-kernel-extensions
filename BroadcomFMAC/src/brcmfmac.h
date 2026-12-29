@@ -223,6 +223,9 @@ struct brcmf_softc {
 	uint32_t sdpcm_rx_frames;	/* frames read from F2 */
 	uint32_t sdpcm_rx_polls;	/* RX poll task runs */
 	uint32_t sdpcm_rx_errors;	/* failed F2 RX reads */
+	uint32_t sdpcm_rx_read_errors;	/* F2 reads that failed mid-frame */
+	uint32_t sdpcm_rx_flushes;	/* frames terminated to resync RX */
+	int sdpcm_rx_multiblock;	/* host takes multi-block F2 reads */
 	uint8_t *sdpcm_glombuf;		/* RX superframe being split */
 	uint32_t sdpcm_glom_len;	/* its length, 0 = none */
 	uint32_t sdpcm_glom_off;	/* next subframe */
@@ -230,6 +233,9 @@ struct brcmf_softc {
 	uint32_t sdpcm_glom_frames;
 	uint32_t sdpcm_glom_bad;
 	uint32_t sdpcm_tx_credit_waits;	/* TX waits for firmware credits */
+	int sdpcm_irq;			/* SDIO card interrupt claimed */
+	uint32_t sdpcm_irqs;		/* card interrupts serviced */
+	uint32_t sdpcm_irq_empty;	/* ... that found no status bit set */
 	struct task sdpcm_rx_task;	/* RX processing task */
 	struct task sdpcm_tx_task;	/* TX processing task */
 	struct taskqueue *sdpcm_tq;	/* dedicated taskqueue for rx/tx tasks */
@@ -326,6 +332,8 @@ struct brcmf_softc {
 	uint32_t isr_task_count;
 	uint32_t tx_count;
 	uint32_t tx_drops;
+	uint32_t tx_notrun;		/* TX dropped: VAP not in RUN */
+	int tx_notrun_state;		/* VAP state at the last such drop */
 	uint32_t tx_complete_count;
 	uint32_t rx_complete_count;
 	uint32_t rx_deliver_fail;  /* m_get2 allocation failures */
@@ -356,6 +364,7 @@ struct brcmf_softc {
 
 	/* Link state */
 	int link_up;
+	int join_busy;			/* newstate(AUTH), which joins, is running */
 	struct task link_task;
 	struct task restart_task;
 	uint8_t join_bssid[6];

@@ -6,7 +6,9 @@
 
 .PATH:	${.CURDIR}/src
 KMOD=	zram
-SRCS=	zram.c lz4.c
+# vnode_if.h is generated; zram.c needs it for the root vnode that decides
+# kern.zram.enable=-1. Listing it lets the module build without KERNBUILDDIR.
+SRCS=	zram.c lz4.c vnode_if.h
 
 .if defined(ZRAM_NO_SWAPON_EXPORT)
 CFLAGS+= -DZRAM_NO_SWAPON_EXPORT

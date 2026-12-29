@@ -17,8 +17,15 @@ the device; run `swapon /dev/zram0` yourself.
 
 ## Defaults and tunables
 
-Nothing needs configuring. At load the device is created on every machine,
-with a size of 200% of RAM (at most 16 GB) and a cap of 50% of RAM on the memory its
+Nothing needs configuring. At load the kext decides from the root file
+system: on when the root is `ufs` (the Pi image, UFS installs) or `unionfs`
+(the live ISO), off on `zfs` and anything else, because ZFS installs have no
+swap by design and swap there lets the pager push app pages out while the ARC
+still holds memory. dmesg (and `/var/log/system.log`) says which way it went,
+e.g. `zram: on (root is ufs)` or `zram: off (root is zfs; kern.zram.enable=1
+turns it on)`. `kern.zram.enable=1` forces it on, `0` forces it off.
+
+When on, the device is created with a size of 200% of RAM (at most 16 GB) and a cap of 50% of RAM on the memory its
 data may use. Storage is taken page by page when written, so an idle device
 costs only its page table (8 bytes per 4 KB of device).
 
@@ -27,7 +34,7 @@ Set before loading (kenv, `loader.conf`, or `cmdline.txt` on the Pi as
 
 | name | default | meaning |
 | --- | --- | --- |
-| `enable` | 1 | 0 off, 1 on |
+| `enable` | -1 | -1 automatic (on when the root is `ufs` or `unionfs`), 0 off, 1 on |
 | `size_pct` | 200 | device size, percent of RAM |
 | `size_max_mb` | 16384 | largest device size derived from `size_pct` |
 | `mem_limit_pct` | 50 | cap on memory for stored data, percent of RAM |

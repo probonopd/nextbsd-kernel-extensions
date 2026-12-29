@@ -278,6 +278,12 @@ brcmf_security_sysctl_init(struct brcmf_softc *sc)
 	    "tx_drops", CTLFLAG_RD, &sc->tx_drops, 0,
 	    "TX packets dropped (ring full)");
 	SYSCTL_ADD_UINT(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
+	    "tx_notrun", CTLFLAG_RD, &sc->tx_notrun, 0,
+	    "TX frames dropped because the VAP was not in RUN");
+	SYSCTL_ADD_INT(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
+	    "tx_notrun_state", CTLFLAG_RD, &sc->tx_notrun_state, 0,
+	    "VAP state at the last such drop (net80211 enum)");
+	SYSCTL_ADD_UINT(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
 	    "tx_complete", CTLFLAG_RD, &sc->tx_complete_count, 0,
 	    "TX completions processed");
 	SYSCTL_ADD_UINT(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,

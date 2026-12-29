@@ -63,6 +63,8 @@
 #include <sys/pcpu.h>
 #include <sys/smp.h>
 #include <sys/types.h>
+#include <sys/mount.h>
+#include <sys/vnode.h>
 #include <machine/atomic.h>
 
 #include <vm/vm.h>
@@ -128,13 +130,15 @@ static SYSCTL_NODE(_kern, OID_AUTO, zram, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Compressed RAM swap");
 
 /*
- * On by default on every machine: an idle device costs only its page table,
- * and machines with much RAM rarely swap, so there is nothing to gain from
- * leaving it off.
+ * Automatic by default, decided from the root file system: live media and
+ * UFS installs (the Pi image) have no swap and benefit, while ZFS installs
+ * have no swap by design and, with swap present, the pager would push app
+ * pages out while the ARC still holds memory.
  */
-static int zram_enable = 1;
+#define	ZRAM_ENABLE_AUTO	(-1)
+static int zram_enable = ZRAM_ENABLE_AUTO;
 SYSCTL_INT(_kern_zram, OID_AUTO, enable, CTLFLAG_RWTUN, &zram_enable, 0,
-    "0 = off, 1 = on");
+    "-1 = automatic (on when root is ufs or unionfs), 0 = off, 1 = on");
 
 /*
  * Twice RAM: desktop pages compress about 3-5:1, so a cap of half of RAM
@@ -1032,13 +1036,45 @@ zram_remove(void)
 	return (0);
 }
 
+/*
+ * kextd loads the kext after the root is mounted (on the live ISO after
+ * vfs.pivot), so the root's type is known here.  unionfs is the live ISO's
+ * writable union over its compressed UFS root.
+ */
+static bool
+zram_wanted(void)
+{
+	const char *fstype;
+
+	if (zram_enable == 0) {
+		printf("zram: off (kern.zram.enable=0)\n");
+		return (false);
+	}
+	if (zram_enable != ZRAM_ENABLE_AUTO) {
+		printf("zram: on (kern.zram.enable=1)\n");
+		return (true);
+	}
+	if (rootvnode == NULL || rootvnode->v_mount == NULL) {
+		printf("zram: off (no root mounted yet; "
+		    "kern.zram.enable=1 turns it on)\n");
+		return (false);
+	}
+	fstype = rootvnode->v_mount->mnt_stat.f_fstypename;
+	if (strcmp(fstype, "ufs") == 0 || strcmp(fstype, "unionfs") == 0) {
+		printf("zram: on (root is %s)\n", fstype);
+		return (true);
+	}
+	printf("zram: off (root is %s; kern.zram.enable=1 turns it on)\n",
+	    fstype);
+	return (false);
+}
+
 static int
 zram_load(void)
 {
 	int error;
 
-	if (zram_enable == 0) {
-		printf("zram: not enabled (kern.zram.enable=0)\n");
+	if (!zram_wanted()) {
 		return (0);
 	}
 	error = zram_create();

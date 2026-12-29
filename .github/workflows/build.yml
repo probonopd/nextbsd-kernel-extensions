@@ -40,6 +40,19 @@ env:
   BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
   # linux-firmware release the bundled firmware comes from (KEXT_FIRMWARE).
   LINUX_FIRMWARE_TAG: "20260519"
+  # Build every module with CTF (nextbsd/nextbsd-kernel-extensions-graphics#54,
+  # nextbsd/nextbsd#1145). kmod.mk runs ctfconvert/ctfmerge only when MK_CTF
+  # is on, and the CTF option defaults to off, so an out-of-tree module build
+  # gets none. A kernel build turns it on for its own modules (GENERIC's
+  # `makeoptions WITH_CTF=1`, plus DEBUG=-g, passed down as DEBUG_FLAGS);
+  # this passes the same two to each module make. ctfconvert needs DWARF,
+  # hence DEBUG_FLAGS=-g. With DEBUG_FLAGS set, kmod.mk links <mod>.ko.full,
+  # merges the CTF into it, and writes <mod>.ko with the DWARF stripped
+  # (SPLIT_KERNEL_DEBUG) but .SUNW_ctf kept, so the shipped binary grows by
+  # its CTF only. Without the section, every kext load prints "no .SUNW_ctf
+  # section" / "failed to load CTF" under bootverbose and DTrace cannot see
+  # the module's types.
+  KMOD_CTF_FLAGS: WITH_CTF=yes DEBUG_FLAGS=-g
 
 jobs:
   # The FreeBSD-derived kexts (E21, nextbsd/nextbsd#554). Each top-level
@@ -117,7 +130,7 @@ jobs:
             --cross-bindir="${CROSS_BINDIR}" \
             TARGET="${{ matrix.target }}" \
             TARGET_ARCH="${{ matrix.target_arch }}" \
-            buildenv BUILDENV_SHELL="make -k -C /usr/src/sys/modules -j$(nproc) MODULES_OVERRIDE='$MODS' SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj" || true
+            buildenv BUILDENV_SHELL="make -k -C /usr/src/sys/modules -j$(nproc) ${KMOD_CTF_FLAGS} MODULES_OVERRIDE='$MODS' SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj" || true
 
       # Kexts built from this repo's own Makefiles: the net80211 family and the
       # vendored Realtek driver.
@@ -129,7 +142,7 @@ jobs:
               --cross-bindir="${CROSS_BINDIR}" \
               TARGET="${{ matrix.target }}" \
               TARGET_ARCH="${{ matrix.target_arch }}" \
-              buildenv BUILDENV_SHELL="make -C $d -j$(nproc) SRCTOP=/usr/src SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj") || true
+              buildenv BUILDENV_SHELL="make -C $d -j$(nproc) ${KMOD_CTF_FLAGS} SRCTOP=/usr/src SYSDIR=/usr/src/sys KERNBUILDDIR=$KERNEL_SDK/obj") || true
           done
 
       # Each kext's module, its metadata (kldxref: MODULE_DEPEND, MODULE_PNP_INFO)

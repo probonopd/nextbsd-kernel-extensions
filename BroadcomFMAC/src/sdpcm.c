@@ -76,6 +76,16 @@
 #define SDPCM_GLOM_BUFSZ	65536
 #define SDPCM_GLOMDESC		0x80	/* SW header channel byte flag */
 
+/* CCCR I/O abort register; takes the number of the function to abort. */
+#define SDIO_CCCR_ABORT		0x06
+/* SDIO core registers on F1 used to drop the rest of an RX frame. */
+#define SBSDIO_FUNC1_FRAMECTRL	0x1000D
+#define SFC_RF_TERM		0x01	/* terminate the current RX frame */
+#define SBSDIO_FUNC1_RFRAMEBCLO	0x1001B	/* bytes left in the RX frame */
+#define SBSDIO_FUNC1_RFRAMEBCHI	0x1001C
+/* Each poll is one CMD52; bounded so a wedged chip cannot hold sdio_lock. */
+#define SDPCM_RXFAIL_TRIES	1000
+
 /* Forward declarations */
 static struct mbuf *brcmf_sdpcm_rx_mbuf(struct brcmf_softc *sc,
     uint8_t *data, uint16_t len);
@@ -126,6 +136,13 @@ static void brcmf_sdpcm_poll(void *arg);
 #define SDPCM_POLL_IDLE_MS	50
 #define SDPCM_POLL_HOLD_MS	500
 
+/*
+ * With the SDIO card interrupt the chip says when frames wait, and the
+ * idle poll only backs it up: a lost interrupt or an RX run skipped while
+ * an ioctl held the bus costs at most this long.
+ */
+#define SDPCM_POLL_IRQ_MS	100
+
 static int
 brcmf_sdpcm_ms_to_ticks(int ms)
 {
@@ -141,7 +158,14 @@ brcmf_sdpcm_mark_activity(struct brcmf_softc *sc)
 	atomic_store_int(&sc->sdpcm_last_activity, ticks);
 }
 
-/* Next poll delay: busy period while recent traffic, idle period otherwise. */
+/*
+ * Next poll delay: busy period while recent traffic, idle period otherwise.
+ * The busy period applies with the card interrupt too: under a steady
+ * stream, interrupt-only RX pays an interrupt, a handler that touches the
+ * SDIO core and a task switch for every few frames, and at 1000 UDP
+ * packets/s it delivered 4063 of 5000 where the busy poll delivered 4956.
+ * The interrupt still wakes RX from idle, so idle CPU stays low.
+ */
 static int
 brcmf_sdpcm_poll_ticks(struct brcmf_softc *sc)
 {
@@ -151,6 +175,8 @@ brcmf_sdpcm_poll_ticks(struct brcmf_softc *sc)
 	if (since >= 0 &&
 	    since < brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_hold_ms))
 		return (brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_busy_ms));
+	if (sc->sdpcm_irq)
+		return (brcmf_sdpcm_ms_to_ticks(SDPCM_POLL_IRQ_MS));
 	return (brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_idle_ms));
 }
 
@@ -272,32 +298,94 @@ brcmf_sdpcm_send(struct brcmf_softc *sc, uint8_t channel,
 }
 
 /*
+ * Drop the rest of the current RX frame, as Linux's brcmf_sdio_rxfail()
+ * does without asking for a retransmit. Otherwise the next read starts
+ * in the middle of this frame and every frame after it is misparsed.
+ * abort also ends a CMD53 that failed, so the card leaves the transfer.
+ */
+static void
+brcmf_sdpcm_rxfail(struct brcmf_softc *sc, bool abort)
+{
+	struct sdio_func *f1 = sc->sdio_func1;
+	uint32_t left, last;
+	uint8_t hi, lo;
+	int err, i;
+
+	sc->sdpcm_rx_flushes++;
+	sc->sdpcm_glom_len = 0;
+	if (abort) {
+		sdio_f0_write_1(f1, SDIO_CCCR_ABORT, sc->sdio_func2->fn, &err);
+	}
+	sdio_write_1(f1, SBSDIO_FUNC1_FRAMECTRL, SFC_RF_TERM, &err);
+	if (err != 0) {
+		return;
+	}
+	last = 0xFFFF;
+	for (i = 0; i < SDPCM_RXFAIL_TRIES; i++) {
+		hi = sdio_read_1(f1, SBSDIO_FUNC1_RFRAMEBCHI, &err);
+		if (err != 0) {
+			return;
+		}
+		lo = sdio_read_1(f1, SBSDIO_FUNC1_RFRAMEBCLO, &err);
+		if (err != 0) {
+			return;
+		}
+		left = (hi << 8) | lo;
+		if (left == 0) {
+			return;
+		}
+		/* A count that grows means a new frame, not this one. */
+		if (hi > (last >> 8) && lo > (last & 0xFF)) {
+			return;
+		}
+		last = left;
+	}
+}
+
+/*
  * Read the rest of the current F2 frame. One command per 64-byte block
  * kept the bus busy for 655 us per KB, more than half of every second
  * under load; one multi-block CMD53 for the whole blocks takes 111 us.
+ * Multi-block reads timed out on BCM2711's Arasan controller, so they
+ * are used only where sdpcm_rx_multiblock says the host handles them.
  * The tail is read in byte mode, so nothing past the frame is read.
+ * On a failed read the caller must not use dst: part of it is stale.
  */
-static void
+static int
 brcmf_sdpcm_f2_read(struct brcmf_softc *sc, uint8_t *dst, uint32_t len)
 {
 	device_t bus = device_get_parent(sc->sdio_func2->dev);
 	uint32_t off, xfer;
+	int error;
 
 	off = 0;
-	if (len >= 2 * SDPCM_F2_BLKSZ) {
+	if (sc->sdpcm_rx_multiblock != 0 && len >= 2 * SDPCM_F2_BLKSZ) {
 		xfer = rounddown2(len, SDPCM_F2_BLKSZ);
-		if (xfer > 511 * SDPCM_F2_BLKSZ)
+		if (xfer > 511 * SDPCM_F2_BLKSZ) {
 			xfer = 511 * SDPCM_F2_BLKSZ;
-		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		}
+		error = SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
 		    xfer, dst, false);
+		if (error != 0) {
+			goto fail;
+		}
 		off = xfer;
 	}
 	for (; off < len; off += xfer) {
 		xfer = len - off > SDPCM_F2_BLKSZ ? SDPCM_F2_BLKSZ :
 		    roundup2(len - off, 4);
-		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		error = SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
 		    xfer, dst + off, false);
+		if (error != 0) {
+			goto fail;
+		}
 	}
+	return (0);
+
+fail:
+	sc->sdpcm_rx_read_errors++;
+	brcmf_sdpcm_rxfail(sc, true);
+	return (error);
 }
 
 static int
@@ -371,11 +459,15 @@ brcmf_sdpcm_glom_read(struct brcmf_softc *sc, const uint8_t *hdr,
     uint16_t flen)
 {
 	uint8_t *gb = sc->sdpcm_glombuf;
+	int error;
 
 	if (flen <= 64)
 		return (EIO);
 	memcpy(gb, hdr, 64);
-	brcmf_sdpcm_f2_read(sc, gb + 64, flen - 64);
+	error = brcmf_sdpcm_f2_read(sc, gb + 64, flen - 64);
+	if (error != 0) {
+		return (error);
+	}
 	sc->sdpcm_gloms++;
 	sc->sdpcm_glom_off = gb[7] < SDPCM_HDRLEN ? SDPCM_HDRLEN : gb[7];
 	sc->sdpcm_glom_len = flen;
@@ -421,8 +513,10 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 			uint16_t peek = buf[0] | (buf[1] << 8);
 			uint16_t comp = buf[2] | (buf[3] << 8);
 			if (peek == 0 || peek == 0xFFFF ||
-			    (peek ^ comp) != 0xFFFF)
+			    (peek ^ comp) != 0xFFFF) {
+				brcmf_sdpcm_rxfail(sc, true);
 				return (error);
+			}
 		}
 	}
 
@@ -457,26 +551,29 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 		return (EIO);
 	}
 
-	/* If frame is larger than 64 bytes, fetch the exact remainder.
-	 * Multi-block reads timed out on BCM2711's Arasan controller; the
-	 * BCM2712 SDHCI handles them, as it does multi-block TX. */
-	{
-		uint16_t peek_flen = buf[0] | (buf[1] << 8);
-		if (peek_flen > 64 && peek_flen <= bufsz)
-			brcmf_sdpcm_f2_read(sc, buf + 64, peek_flen - 64);
-	}
-
 	flen = buf[0] | (buf[1] << 8);
 	flen_comp = buf[2] | (buf[3] << 8);
 
 	if (flen == 0 || flen == 0xFFFF)
 		return (EAGAIN);
 
-	if ((flen ^ flen_comp) != 0xFFFF)
+	/*
+	 * Any frame rejected here has bytes left in the FIFO; drop them so
+	 * the next read starts on a frame header.
+	 */
+	if ((flen ^ flen_comp) != 0xFFFF ||
+	    flen < SDPCM_HDRLEN || flen > bufsz) {
+		brcmf_sdpcm_rxfail(sc, false);
 		return (EIO);
+	}
 
-	if (flen < SDPCM_HDRLEN || flen > bufsz)
-		return (EIO);
+	/* If frame is larger than 64 bytes, fetch the exact remainder. */
+	if (flen > 64) {
+		error = brcmf_sdpcm_f2_read(sc, buf + 64, flen - 64);
+		if (error != 0) {
+			return (error);
+		}
+	}
 
 	sc->sdpcm_rx_seq = buf[4];
 	*channel_out = buf[5] & 0x0F;
@@ -666,6 +763,14 @@ brcmf_sdpcm_ioctl(struct brcmf_softc *sc, uint32_t cmd, int set,
 
 done:
 	sx_xunlock(&sc->sdio_lock);
+
+	/*
+	 * An interrupt-driven RX run that found the bus held by this ioctl
+	 * gave up; frames that arrived meanwhile would wait for the backup
+	 * poll.
+	 */
+	if (sc->sdpcm_irq && sc->sdpcm_poll_started && !sc->detaching)
+		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
 
 	/* Deliver queued RX mbufs outside sdio_lock */
 	while (rx_list != NULL) {
@@ -963,8 +1068,16 @@ brcmf_sdpcm_rx_task(void *arg, int pending)
 
 	sx_xunlock(&sc->sdio_lock);
 
-	if (i > 0)
+	if (i > 0) {
 		brcmf_sdpcm_mark_activity(sc);
+		/*
+		 * An interrupt-driven run starts traffic while the 100 ms
+		 * backup poll is armed; switch to the busy poll now.
+		 */
+		if (sc->sdpcm_irq) {
+			brcmf_sdpcm_kick_poll(sc);
+		}
+	}
 	/* Budget used up: more frames are likely queued, do not wait a tick. */
 	if (i == SDPCM_RX_BUDGET && sc->sdpcm_poll_started && !sc->detaching)
 		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
@@ -1001,6 +1114,28 @@ brcmf_sdpcm_poll(void *arg)
 	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
 }
 
+/*
+ * Multi-block F2 reads are allowed only on hosts seen to handle them.
+ * They timed out on BCM2711's Arasan controller (Pi 4, Pi 400), and an
+ * unknown host is better slow than losing frames. The function device
+ * hangs off sdiob, which hangs off the host controller.
+ */
+static int
+brcmf_sdpcm_host_multiblock(struct brcmf_softc *sc)
+{
+	device_t sdiob, host;
+
+	sdiob = device_get_parent(sc->sdio_func2->dev);
+	host = sdiob != NULL ? device_get_parent(sdiob) : NULL;
+	if (host == NULL) {
+		return (0);
+	}
+	if (strcmp(device_get_name(host), "sdhci_bcm2712") == 0) {
+		return (1);
+	}
+	return (0);
+}
+
 void
 brcmf_sdpcm_init(struct brcmf_softc *sc)
 {
@@ -1017,6 +1152,7 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 
 	sc->sdpcm_glombuf = malloc(SDPCM_GLOM_BUFSZ, M_BRCMFMAC, M_WAITOK);
 	sc->sdpcm_glom_len = 0;
+	sc->sdpcm_rx_multiblock = brcmf_sdpcm_host_multiblock(sc);
 
 	TASK_INIT(&sc->sdpcm_rx_task, 0, brcmf_sdpcm_rx_task, sc);
 	TASK_INIT(&sc->sdpcm_tx_task, 0, brcmf_sdpcm_tx_task, sc);
@@ -1027,12 +1163,87 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 	taskqueue_start_threads(&sc->sdpcm_tq, 1, PI_NET, "brcmfmac_sdpcm");
 }
 
+#ifdef SDIO_HAVE_CLAIM_IRQ
+/*
+ * SDIO card interrupt, F1. Runs in sdiob's interrupt thread, which keeps
+ * the host's card interrupt masked until this returns and then unmasks
+ * it. The chip holds DAT1 low while a SDIO core INTSTATUS bit that
+ * HOSTINTMASK lets through is set, so the status is cleared here, before
+ * returning; leaving that to the RX task would bring the interrupt
+ * straight back until the task ran. Clearing before the RX task drains
+ * is safe: a frame that arrives after the clear sets FRAME_IND again.
+ */
+static void
+brcmf_sdpcm_isr(void *arg)
+{
+	struct brcmf_softc *sc = arg;
+	uint32_t intst;
+
+	sx_xlock(&sc->sdio_lock);
+	intst = brcmf_sdio_bp_read32(sc, sc->sdiocore.base + SD_REG_INTSTATUS);
+	if (intst != 0)
+		brcmf_sdio_bp_write32(sc,
+		    sc->sdiocore.base + SD_REG_INTSTATUS, intst);
+	/*
+	 * Dead firmware cannot be told to stop raising the interrupt; with
+	 * the mask cleared the chip stops asserting it.
+	 */
+	if (sc->fw_dead)
+		brcmf_sdio_bp_write32(sc,
+		    sc->sdiocore.base + SD_REG_HOSTINTMASK, 0);
+	sx_xunlock(&sc->sdio_lock);
+
+	sc->sdpcm_irqs++;
+	if (intst == 0)
+		sc->sdpcm_irq_empty++;
+	if (!sc->fw_dead && !sc->detaching && sc->sdpcm_poll_started)
+		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
+}
+
+/*
+ * The chip's interrupt comes through F1. Linux claims F2 as well, with a
+ * no-op handler, so IEN enables both as the firmware expects; claiming it
+ * also keeps sdiob from reporting an unhandled function if F2 ever pends.
+ */
+static void
+brcmf_sdpcm_isr_f2(void *arg __unused)
+{
+}
+#endif /* SDIO_HAVE_CLAIM_IRQ */
+
 void
 brcmf_sdpcm_start_poll(struct brcmf_softc *sc)
 {
+	int error;
+
 	if (sc->sdpcm_poll_started)
 		return;
 	sc->sdpcm_poll_started = 1;
+
+#ifdef SDIO_HAVE_CLAIM_IRQ
+	/* The handler reads the SDIO core's status, so it needs the core. */
+	if (sc->sdiocore.base == 0)
+		error = ENXIO;
+	else
+		error = sdio_claim_irq(sc->sdio_func1, brcmf_sdpcm_isr, sc);
+	if (error == 0) {
+		error = sdio_claim_irq(sc->sdio_func2, brcmf_sdpcm_isr_f2, sc);
+		if (error != 0)
+			(void)sdio_release_irq(sc->sdio_func1);
+	}
+#else
+	/*
+	 * Built against a kernel without sdio_claim_irq()
+	 * (nextbsd/nextbsd-kernel#477): poll, as before the interrupt.
+	 */
+	error = EOPNOTSUPP;
+#endif
+	if (error == 0)
+		sc->sdpcm_irq = 1;
+	else
+		device_printf(sc->dev, "no SDIO card interrupt (%d), "
+		    "polling RX\n", error);
+
 	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
 }
 
@@ -1073,6 +1284,13 @@ brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
 	    &sc->sdpcm_poll_hold_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
 	    "Time after the last frame to keep the busy poll period (ms)");
+	SYSCTL_ADD_INT(ctx, list, OID_AUTO, "irq", CTLFLAG_RD,
+	    &sc->sdpcm_irq, 0, "RX driven by the SDIO card interrupt");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "irqs", CTLFLAG_RD,
+	    &sc->sdpcm_irqs, 0, "SDIO card interrupts serviced");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "irq_empty", CTLFLAG_RD,
+	    &sc->sdpcm_irq_empty, 0,
+	    "SDIO card interrupts with no SDIO core status bit set");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_frames", CTLFLAG_RD,
 	    &sc->sdpcm_rx_frames, 0, "SDPCM frames read by the RX poll");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_gloms", CTLFLAG_RD,
@@ -1083,6 +1301,15 @@ brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
 	    &sc->sdpcm_glom_bad, 0, "RX superframes with a bad subframe");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_errors", CTLFLAG_RD,
 	    &sc->sdpcm_rx_errors, 0, "F2 RX reads that failed (not empty)");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_read_errors", CTLFLAG_RD,
+	    &sc->sdpcm_rx_read_errors, 0,
+	    "F2 RX reads that failed after the frame header");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_flushes", CTLFLAG_RD,
+	    &sc->sdpcm_rx_flushes, 0,
+	    "RX frames terminated to resync after an error");
+	SYSCTL_ADD_INT(ctx, list, OID_AUTO, "rx_multiblock", CTLFLAG_RW,
+	    &sc->sdpcm_rx_multiblock, 0,
+	    "Read RX frames with multi-block CMD53 (1 on hosts known to work)");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_polls", CTLFLAG_RD,
 	    &sc->sdpcm_rx_polls, 0, "SDIO RX poll task runs");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "tx_credit_waits", CTLFLAG_RD,
@@ -1096,6 +1323,18 @@ brcmf_sdpcm_stop_poll(struct brcmf_softc *sc)
 	if (!sc->sdpcm_poll_started)
 		return;
 	sc->sdpcm_poll_started = 0;
+	/*
+	 * Release before draining: sdiob waits for a running handler, and
+	 * the handler may still enqueue the RX task. Called without
+	 * sdio_lock, which the handler takes.
+	 */
+#ifdef SDIO_HAVE_CLAIM_IRQ
+	if (sc->sdpcm_irq) {
+		(void)sdio_release_irq(sc->sdio_func2);
+		(void)sdio_release_irq(sc->sdio_func1);
+		sc->sdpcm_irq = 0;
+	}
+#endif
 	callout_drain(&sc->sdpcm_callout);
 
 	if (sc->sdpcm_tq != NULL) {

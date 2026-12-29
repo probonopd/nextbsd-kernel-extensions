@@ -61,6 +61,23 @@ brcmf_link_task(void *arg, int pending)
 
 	BRCMF_DBG(sc, "link_task: link_up=%d\n", sc->link_up);
 
+	/*
+	 * The firmware can report the link while net80211 is still running
+	 * the AUTH transition that issued the join: the event is read during
+	 * the join ioctl itself, or by an RX run right after it. A move to
+	 * RUN from here then races that transition and is lost, and the VAP
+	 * stays short of RUN with every frame but EAPOL dropped. iv_state is
+	 * no guide, net80211 may already show AUTH while the transition runs,
+	 * so the driver's own newstate marks it. The AUTH transition queues
+	 * this task again once it is done.
+	 */
+	if (sc->link_up && (atomic_load_acq_int(&sc->join_busy) != 0 ||
+	    vap->iv_state < IEEE80211_S_AUTH)) {
+		device_printf(sc->dev, "link up during the join, RUN deferred "
+		    "(state %d)\n", vap->iv_state);
+		return;
+	}
+
 	if (sc->link_up) {
 		int bw, sb;
 
@@ -543,6 +560,9 @@ brcmf_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 
 	IEEE80211_UNLOCK(ic);
 
+	if (nstate == IEEE80211_S_AUTH)
+		atomic_store_rel_int(&sc->join_busy, 1);
+
 	BRCMF_DBG(sc, "newstate: %s -> %s arg=%d\n",
 	    state_names[vap->iv_state], state_names[nstate], arg);
 
@@ -688,6 +708,21 @@ done:
 	}
 	{
 		int ret = bvap->newstate(vap, nstate, arg);
+
+		/*
+		 * See brcmf_link_task(): a link reported during the join.
+		 * Cleared before link_up is read, so a link event after this
+		 * point finds the flag clear and queues the task itself.
+		 */
+		if (nstate == IEEE80211_S_AUTH) {
+			atomic_store_rel_int(&sc->join_busy, 0);
+			if (ret == 0 && sc->link_up && !sc->detaching) {
+				device_printf(sc->dev,
+				    "join done with link up, RUN queued\n");
+				taskqueue_enqueue(taskqueue_thread,
+				    &sc->link_task);
+			}
+		}
 
 		/* FullMAC: firmware handles auth/assoc. Cancel net80211's
 		 * management frame timeout — it fires after 2s and aborts
@@ -957,6 +992,8 @@ brcmf_vap_transmit(if_t ifp, struct mbuf *m)
 			if (ntohs(eh->ether_type) == ETHERTYPE_PAE)
 				goto send;
 		}
+		sc->tx_notrun++;
+		sc->tx_notrun_state = vap->iv_state;
 		m_freem(m);
 		return (ENETDOWN);
 	}
